@@ -116,9 +116,41 @@ function result(reply, logout) {
 	return { state: 'rejected', code: code };
 }
 
+// Extract up to 8 same-origin CSS/JS asset URLs from portal.do HTML so the
+// login session matches a real browser loading the portal page before XHR.
+function extract_assets(html) {
+	if (type(html) != 'string' || !length(html))
+		return [];
+	let out = [], seen = {};
+	let matches = match(html, /(href|src)[ \t]*=[ \t]*["']([^"'<> \t\r\n]+)["']/gi);
+	if (!matches)
+		return out;
+	for (let m in matches) {
+		let raw = split(replace(m[2], /&amp;/g, '&'), '#')[0];
+		let base = split(raw, '?')[0];
+		let kind = match(base, /\.css$/i) ? 'css' : (match(base, /\.js$/i) ? 'js' : null);
+		if (!kind)
+			continue;
+		let url = null;
+		if (index(raw, ORIGIN + '/') == 0)
+			url = raw;
+		else if (substr(raw, 0, 1) == '/' && substr(raw, 0, 2) != '//')
+			url = ORIGIN + raw;
+		else if (!match(raw, /^[a-zA-Z][a-zA-Z0-9+.-]*:/) && substr(raw, 0, 2) != '//')
+			url = ORIGIN + '/' + raw;
+		if (!url || length(url) > 1024 || match(url, /[^!-~]|["\\]|(^|\/)\.\.(\/|$)/) || seen[url])
+			continue;
+		seen[url] = true;
+		push(out, { url: url, mode: kind });
+		if (length(out) >= 8)
+			break;
+	}
+	return out;
+}
+
 // The same operation runs for a scheduled check and a manual login. A read-only
 // check ends at discovery. Logout always uses a fresh session for this account.
-function authenticate(action, cfg, request) {
+function authenticate(action, cfg, request, pause) {
 	if (action !== 'check' && action !== 'login' && action !== 'logout')
 		return { state: 'error' };
 	let page = discover(request);
@@ -137,10 +169,18 @@ function authenticate(action, cfg, request) {
 	if (logout && account !== cfg.username)
 		return { state: 'other_account' };
 
-	if (request(page.url, page.from)?.status != 200)
+	let portal_page = request(page.url, page.from, 'nav');
+	if (portal_page?.status != 200)
 		return { state: 'page_failed' };
+	if (!logout) {
+		for (let asset in extract_assets(portal_page.body)) {
+			request(asset.url, page.url, asset.mode);
+			if (pause && pause(200, 700) === false)
+				return { state: 'aborted' };
+		}
+	}
 	let url = ORIGIN + '/PortalJsonAction.do?' + q + '&viewStatus=' + (logout ? '2' : '1');
-	let info = read_json(request(url, page.url, true));
+	let info = read_json(request(url, page.url, 'xhr'));
 	let client = info?.portalForm, server = info?.serverForm, config = info?.portalconfig;
 	if (!server?.serverip || server.portalVer == null || !client?.wlanuserip ||
 	    client.wlanuserip !== param(q, 'wlanuserip') || client.wlanacname !== param(q, 'wlanacname'))
@@ -154,7 +194,7 @@ function authenticate(action, cfg, request) {
 			portaltype: param(q, 'portaltype'), userid: cfg.username, mac: mac,
 			groupId: param(q, 'groupId') || (info.groupId ?? '')
 		});
-		return result(read_json(request(ORIGIN + '/quickauthdisconn.do', page.url, true, post)), true);
+		return result(read_json(request(ORIGIN + '/quickauthdisconn.do', page.url, 'xhr', post)), true);
 	}
 
 	if (!config?.timestamp || !config.uuid || config.id == null || !mac)
@@ -165,6 +205,9 @@ function authenticate(action, cfg, request) {
 		return { state: 'not_desktop' };
 	if (info.authByRas !== false || (config.listpasscode && config.listpasscode != '0'))
 		return { state: 'interactive' };
+	// Mimic human form-fill delay before submitting credentials.
+	if (pause && pause(3000, 7000) === false)
+		return { state: 'aborted' };
 	let data = form({
 		userid: cfg.username, passwd: cfg.password, wlanuserip: client.wlanuserip,
 		wlanacname: client.wlanacname, wlanacIp: server.serverip,
@@ -173,7 +216,7 @@ function authenticate(action, cfg, request) {
 		timestamp: config.timestamp, uuid: config.uuid, portaltype: '0',
 		hostname: param(q, 'hostname'), bindCtrlId: ''
 	});
-	return result(read_json(request(ORIGIN + '/quickauth.do?' + data, page.url, true)), false);
+	return result(read_json(request(ORIGIN + '/quickauth.do?' + data, page.url, 'xhr')), false);
 }
 
-export { authenticate };
+export { authenticate, extract_assets };

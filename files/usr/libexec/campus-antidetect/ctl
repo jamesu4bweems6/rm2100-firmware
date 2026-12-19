@@ -38,8 +38,8 @@ WARN_FILE=${CAMPUS_AD_WARN:-/tmp/campus-antidetect.warn}
 QUARANTINE_DIR=${CAMPUS_AD_QUARANTINE:-/etc/nftables.d.disabled}
 LOCK_FILE=${CAMPUS_AD_LOCK:-/var/lock/campus-antidetect.lock}
 
-DEFAULT_UA_WINDOWS='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-DEFAULT_UA_MACOS='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+DEFAULT_UA_WINDOWS='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36'
+DEFAULT_UA_MACOS='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36'
 
 log() {
 	logger -t campus-antidetect "$*" 2>/dev/null
@@ -132,7 +132,7 @@ load_cfg() {
 	IPID_MODE=inc
 	DSCP_NORM=1
 	MSS_CLAMP=1
-	TCPTS_STRIP=1
+	TCPTS_STRIP=0
 	DISABLE_OFFLOAD=1
 	IPV6_BLOCK=1
 	QUIC_BLOCK=1
@@ -147,10 +147,10 @@ load_cfg() {
 	IGMP_BLOCK=0
 	DNS_REDIRECT=1
 	DOH_BLOCK=1
-	UPSTREAM_DOH=1
-	UPSTREAM_DOH_PROVIDER=cn
+	UPSTREAM_DOH=0
+	UPSTREAM_DOH_PROVIDER=alidns
 	DOH_BYPASS_DOMAINS='edu.cn'
-	UA_REWRITE=1
+	UA_REWRITE=0
 	UA_PORTS='80 8080'
 	UA_PRESET=windows
 	UA_CUSTOM=''
@@ -862,8 +862,17 @@ apply_dns() (
 	sync_dnsmasq 0 "$is_boot" || return $?
 	if [ "$ENABLED" = 1 ] && [ "$UPSTREAM_DOH" = 1 ]; then
 		[ -x "$DOH_INIT" ] || warn_add "系统未安装 https-dns-proxy，上游加密 DNS 未生效"
-	elif [ -x "$DOH_INIT" ] && [ "$is_boot" = 0 ]; then
-		"$DOH_INIT" stop >/dev/null 2>&1
+	elif [ -x "$DOH_INIT" ]; then
+		# 首刷时 OpenWrt 打包的 https-dns-proxy 默认启用且带自动劫持 dnsmasq 钩子；
+		# 关闭上游 DoH 时即使用 --boot 也必须先清除其默认劫持并禁用自启。
+		uci -q batch <<'UCI' >/dev/null 2>&1 && uci -q commit https-dns-proxy >/dev/null 2>&1
+set https-dns-proxy.config=main
+set https-dns-proxy.config.dnsmasq_config_update='-'
+set https-dns-proxy.config.force_dns='0'
+UCI
+		if [ "$is_boot" = 0 ]; then
+			"$DOH_INIT" stop >/dev/null 2>&1
+		fi
 		"$DOH_INIT" disable >/dev/null 2>&1
 	fi
 	return 0
@@ -926,8 +935,10 @@ sync_uaproxy() {
 			warn_add "系统缺少 /usr/sbin/campus-uaproxy，明文 HTTP UA 改写未生效"
 		fi
 	else
-		if [ -x "$UAPROXY_INIT" ] && [ "$is_boot" = "0" ]; then
-			CAMPUS_AD_MANAGED=1 "$UAPROXY_INIT" stop >/dev/null 2>&1
+		if [ -x "$UAPROXY_INIT" ]; then
+			if [ "$is_boot" = "0" ]; then
+				CAMPUS_AD_MANAGED=1 "$UAPROXY_INIT" stop >/dev/null 2>&1
+			fi
 			"$UAPROXY_INIT" disable >/dev/null 2>&1
 		fi
 	fi
@@ -962,6 +973,8 @@ prepare_boot() {
 }
 
 check_health() {
+	skip_dns_probe=0
+	[ "$1" = "--skip-dns-probe" ] && skip_dns_probe=1
 	load_cfg
 	result=0
 	want_ua=0
@@ -971,10 +984,26 @@ check_health() {
 	if [ "$want_ua" != "$has_ua" ] || [ -f "$RUN_DIR/fw.pending" ]; then
 		apply_nft || result=$?
 	fi
-	if { [ "$ENABLED" = 1 ] && [ "$UPSTREAM_DOH" = 1 ]; } || [ -f "$RUN_DIR/dns.pending" ]; then
+	if [ -f "$RUN_DIR/dns.pending" ]; then
 		refresh_dns_bypass || result=$?
+	elif [ "$ENABLED" = 1 ] && [ "$UPSTREAM_DOH" = 1 ]; then
+		# 代理进程已退出时立即回退普通 WAN DNS，无需等待远程探测周期。
+		if [ -s "$RUN_DIR/doh.ready" ] && ! doh_running; then
+			refresh_dns_bypass || result=$?
+		elif [ "$skip_dns_probe" != 1 ]; then
+			refresh_dns_bypass || result=$?
+		fi
 	fi
 	return "$result"
+}
+
+watch_jitter() {
+	base=$1
+	span=$2
+	now=$(date +%s 2>/dev/null)
+	case "$now" in ''|*[!0-9]*) now=0 ;; esac
+	off=$(( ($$ * 7 + now * 13) % (span + 1) ))
+	printf '%s' $((base + off))
 }
 
 apply_profile() {
@@ -988,7 +1017,7 @@ set campus-antidetect.main.ttl_mode='128'
 set campus-antidetect.main.ipid_mode='inc'
 set campus-antidetect.main.dscp_normalize='1'
 set campus-antidetect.main.mss_clamp='1'
-set campus-antidetect.main.tcpts_strip='1'
+set campus-antidetect.main.tcpts_strip='0'
 set campus-antidetect.main.disable_offload='1'
 set campus-antidetect.main.ipv6_block='1'
 set campus-antidetect.main.quic_block='1'
@@ -1015,7 +1044,7 @@ set campus-antidetect.main.ttl_mode='128'
 set campus-antidetect.main.ipid_mode='inc'
 set campus-antidetect.main.dscp_normalize='1'
 set campus-antidetect.main.mss_clamp='1'
-set campus-antidetect.main.tcpts_strip='1'
+set campus-antidetect.main.tcpts_strip='0'
 set campus-antidetect.main.disable_offload='1'
 set campus-antidetect.main.ipv6_block='1'
 set campus-antidetect.main.quic_block='1'
@@ -1029,8 +1058,8 @@ set campus-antidetect.main.stun_block='0'
 set campus-antidetect.main.igmp_block='0'
 set campus-antidetect.main.dns_redirect='1'
 set campus-antidetect.main.doh_block='1'
-set campus-antidetect.main.upstream_doh='1'
-set campus-antidetect.main.ua_rewrite='1'
+set campus-antidetect.main.upstream_doh='0'
+set campus-antidetect.main.ua_rewrite='0'
 commit campus-antidetect
 UCI
 			;;
@@ -1356,12 +1385,34 @@ case "$cmd" in
 		with_lock prepare_boot
 		;;
 	check-health)
-		with_lock check_health
+		with_lock check_health "$@"
 		;;
 	watch)
 		with_lock apply_all || log "初始应用失败，请查看诊断提示"
+		next_doh_probe=0
 		while sleep 15; do
-			with_lock check_health || log "运行状态同步失败，请查看诊断提示"
+			now=$(date +%s 2>/dev/null)
+			case "$now" in ''|*[!0-9]*) now=0 ;; esac
+			if [ "$next_doh_probe" = 0 ]; then
+				if [ -s "$RUN_DIR/doh.ready" ]; then
+					next_doh_probe=$((now + $(watch_jitter 480 240)))
+				else
+					next_doh_probe=$((now + $(watch_jitter 45 30)))
+				fi
+			fi
+			skip_arg='--skip-dns-probe'
+			[ "$now" -ge "$next_doh_probe" ] && skip_arg=''
+			with_lock check_health $skip_arg || log "运行状态同步失败，请查看诊断提示"
+			if [ -z "$skip_arg" ]; then
+				if [ -s "$RUN_DIR/doh.ready" ]; then
+					next_doh_probe=$((now + $(watch_jitter 480 240)))
+				else
+					next_doh_probe=$((now + $(watch_jitter 45 30)))
+				fi
+			elif [ ! -s "$RUN_DIR/doh.ready" ] && [ $((next_doh_probe - now)) -gt 90 ]; then
+				# 进程崩溃刚触发回退时，缩短下次恢复探测间隔。
+				next_doh_probe=$((now + $(watch_jitter 45 30)))
+			fi
 		done
 		;;
 	profile)

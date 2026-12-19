@@ -1,6 +1,6 @@
 #!/bin/sh
 # campus-fix v2.17: version stamp (queried via: cat /etc/campus-fix-version)
-echo "2.17.1" > /etc/campus-fix-version
+echo "2.17.2" > /etc/campus-fix-version
 
 # Replace default banner with campus-fix usage notes
 cat > /etc/banner <<EOF
@@ -9,15 +9,15 @@ cat > /etc/banner <<EOF
 
  Anti-detection: ACTIVE (LuCI: 网络 > 防检测与诊断)
    TTL/hoplimit  -> 128 (WAN only, 可在 LuCI 切换 128/64)
-   TCP Timestamp -> SYN 剥离 (防多设备时钟偏移检测)
    IP-ID         -> 分片安全全局递增 (WAN only)
    DSCP/MSS/SYN  -> CS0 / PMTU clamp / 聚合 SYN 限速
-   IPv6/QUIC/DoH -> 显式阻断 IPv6 转发、QUIC 快速回退、DoH/私密中继拦截
-   DNS / 上游DoH -> LAN 53 重定向 + https-dns-proxy 上游加密 DNS (校内域直连)
-   明文 HTTP UA  -> campus-uaproxy 透明改写统一为 Windows 桌面 UA (非 HTTP 自动透传)
+   IPv6/QUIC/DoH -> 显式阻断 IPv6 转发、QUIC 快速回退、客户端 DoH 拦截
+   DNS / NTP     -> LAN 53/123 重定向到本机，默认直连校园网 DNS
+   路由 TCP 栈   -> 原生关闭 tcp_timestamps (对齐 Windows，无 NOP 填充)
+   进阶实验项    -> 透明 HTTP UA 改写 / 上游 DoH / SYN TS 剥离默认关闭，按需在 LuCI 开启
    流卸载防护    -> 强制关闭软/硬件 flow_offloading + fw4guard 启动干跑守卫
    WAN MAC       -> 默认出厂 MAC；LuCI 页面 网络 > 校园网 MAC
-   Portal 认证   -> LuCI 网络 > 校园网认证（3.3.3.3，自动登录、检测、下线、定时重连）
+   Portal 认证   -> LuCI 网络 > 校园网认证（桌面浏览器会话模拟 + 在线稳态低噪保活）
 
  Adjust: LuCI -> 网络 -> 防检测与诊断 (或 /usr/libexec/campus-antidetect/ctl)
 

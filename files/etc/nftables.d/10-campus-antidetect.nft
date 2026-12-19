@@ -1,11 +1,6 @@
 # 由 /usr/libexec/campus-antidetect/ctl 生成，请通过 LuCI「网络 → 防检测与诊断」或 UCI 修改
 # 所有规则统一限定在 WAN 出方向（排除 lo 与 br-lan），避免干扰内网互访及污染 IP-ID 步进。
 
-chain campus_tcpts_strip {
-	type filter hook postrouting priority mangle + 8; policy accept;
-	oifname != "lo" oifname != "br-lan" tcp flags & (syn | ack) == syn reset tcp option timestamp counter comment "campus-fix: strip TCP timestamp on SYN (defeat clock-skew)"
-}
-
 chain campus_ttl_postrouting {
 	type filter hook postrouting priority mangle + 10; policy accept;
 	oifname != "lo" oifname != "br-lan" ip ttl set 128 counter comment "campus-fix: normalize IPv4 TTL"

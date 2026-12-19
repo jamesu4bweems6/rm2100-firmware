@@ -38,6 +38,40 @@ function interval(value) {
 		int(value, 10) <= 3600 ? int(value, 10) : 90;
 }
 
+function random_int() {
+	let f = open('/dev/urandom', 'r');
+	if (f) {
+		let bytes = f.read(2);
+		f.close();
+		if (bytes && length(bytes) == 2)
+			return ord(bytes, 0) * 256 + ord(bytes, 1);
+	}
+	let c = clock(true);
+	return (c[1] + c[0] * 13) & 0xffff;
+}
+
+function rand_range(min, max, seed) {
+	if (max <= min)
+		return min;
+	let r = seed != null ? int(seed, 10) : random_int();
+	if (r < 0)
+		r = -r;
+	return min + (r % (max - min + 1));
+}
+
+// Apply +-35% jitter to periodic polling intervals to avoid fixed-cadence signatures.
+function jitter(base, seed) {
+	let n = int(base, 10);
+	if (!n || n < 15)
+		n = 90;
+	let span = int(n * 7 / 20);
+	if (span < 1)
+		span = 1;
+	let delta = rand_range(0, span * 2, seed) - span;
+	let out = n + delta;
+	return out >= 15 ? out : 15;
+}
+
 function valid_time(value) {
 	return !value || !!match(value, /^([01][0-9]|2[0-3]):[0-5][0-9]$/);
 }
@@ -132,5 +166,5 @@ function active(cfg, now) {
 	return start < end ? hm >= start && hm < end : hm >= start || hm < end;
 }
 
-export { DIR, DEADLINE, acquire, save_file, deadline, interval, valid_time, active,
-	normalize_holidays, resume_time, night_until };
+export { DIR, DEADLINE, acquire, save_file, deadline, interval, jitter, rand_range,
+	valid_time, active, normalize_holidays, resume_time, night_until };

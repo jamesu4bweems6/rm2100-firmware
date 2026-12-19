@@ -26,7 +26,7 @@ INIT_AD = ROOT / 'files/etc/init.d/campus-antidetect'
 HOTPLUG = ROOT / 'files/etc/hotplug.d/iface/60-campus-antidetect'
 DEFAULTS = ROOT / 'files/etc/uci-defaults/87-campus-antidetect'
 BANNER = ROOT / 'files/etc/uci-defaults/99-campus-fix-banner'
-VIEW = ROOT / 'files/www/luci-static/resources/view/campus-antidetect-v1.js'
+VIEW = ROOT / 'files/www/luci-static/resources/view/campus-antidetect-v2.js'
 MENU = ROOT / 'files/usr/share/luci/menu.d/luci-app-campus-antidetect.json'
 ACL = ROOT / 'files/usr/share/rpcd/acl.d/luci-app-campus-antidetect.json'
 UCITRACK = ROOT / 'files/usr/share/ucitrack/campus-antidetect.json'
@@ -343,13 +343,43 @@ class AntidetectCtlTests(unittest.TestCase):
         # WAN-only scoping: never touch lo or br-lan
         self.assertIn('oifname != "lo" oifname != "br-lan" ip ttl set 128', text)
         self.assertIn('oifname != "lo" oifname != "br-lan" ip frag-off & 0x3fff == 0 ip id set numgen inc mod 65536', text)
-        self.assertIn('tcp flags & (syn | ack) == syn reset tcp option timestamp counter', text)
+        self.assertNotIn('campus_tcpts_strip', text, '默认平衡档不应启用会填入 10+ 连续 NOP 的 SYN 时间戳剥离')
         self.assertIn('iifname "br-lan" oifname != "lo" oifname != "br-lan" meta nfproto ipv6 counter drop', text)
         self.assertIn('udp dport 443 counter reject', text)
         self.assertIn('set campus_doh_ips4', text)
-        self.assertNotIn('campus_uaproxy_redirect', text, '未运行 uaproxy 时绝不能写入 80 重定向')
+        self.assertNotIn('campus_uaproxy_redirect', text, '默认平衡档及未运行 uaproxy 时绝不能写入 80 重定向')
+
+    def test_default_apply_is_low_noise_and_neutralizes_stock_doh_on_boot(self):
+        r = self.r
+        r.set_uci('firewall.@defaults[0].flow_offloading', '1')
+        r.set_uci('firewall.@defaults[0].flow_offloading_hw', '1')
+        r.set_uci('dhcp.lan.ra', 'server')
+        r.set_uci('https-dns-proxy.config.dnsmasq_config_update', '*')
+        r.set_uci('https-dns-proxy.config.force_dns', '1')
+        res = r.run('apply', '--boot')
+        self.assertEqual(res.returncode, 0, res.stderr.decode())
+        db = r.uci()
+        self.assertEqual(db['firewall.@defaults[0].flow_offloading'], '0')
+        self.assertEqual(db['firewall.@defaults[0].flow_offloading_hw'], '0')
+        self.assertEqual(db['dhcp.lan.ra'], 'disabled')
+        self.assertEqual(db['dhcp.lan.dhcpv6'], 'disabled')
+        self.assertEqual(db['dhcp.@dnsmasq[0].noresolv'], '0')
+        self.assertEqual(db['https-dns-proxy.config.dnsmasq_config_update'], '-')
+        self.assertEqual(db['https-dns-proxy.config.force_dns'], '0')
+        self.assertIn('doh-init disable', r.calls())
+        self.assertIn('ua-init disable', r.calls())
+        self.assertFalse(any(c.startswith('probe ') for c in r.calls()), '默认档不应触发任何外部 DoH 探测')
+        r.reset_calls()
+        self.assertEqual(r.run('apply').returncode, 0)
+        self.assertEqual(r.run('check-health').returncode, 0)
+        self.assertEqual(r.uci()['dhcp.@dnsmasq[0].noresolv'], '0')
+        self.assertNotIn('server=127.', r.dnsmasq_conf.read_text(encoding='utf-8'))
+        self.assertNotIn('campus_uaproxy_redirect', r.nft.read_text(encoding='utf-8'))
+        self.assertNotIn('campus_tcpts_strip', r.nft.read_text(encoding='utf-8'))
+        self.assertFalse(any(c.startswith('probe ') for c in r.calls()), '默认档稳态巡检不应发外部 DoH 探测')
 
     def test_uaproxy_redirect_respects_wifi_lanonly_and_bypass_sets(self):
+        self.r.set_uci('campus-antidetect.main.ua_rewrite', '1')
         res = self.r.run('render-nft', '--force-ua')
         self.assertEqual(res.returncode, 0, res.stderr.decode())
         text = res.stdout.decode('utf-8')
@@ -360,6 +390,9 @@ class AntidetectCtlTests(unittest.TestCase):
         self.assertIn('meta mark & 0x40000000 == 0 ip daddr != @campus_uaproxy_bypass4 tcp dport { 80, 8080 } ct mark set ct mark | 0x20000000 counter redirect to :10880', text)
 
     def test_apply_disables_offload_and_starts_services_and_upstream_doh(self):
+        self.r.set_uci('campus-antidetect.main.ua_rewrite', '1')
+        self.r.set_uci('campus-antidetect.main.upstream_doh', '1')
+        self.r.set_uci('campus-antidetect.main.upstream_doh_provider', 'cn')
         self.r.set_uci('firewall.@defaults[0].flow_offloading', '1')
         self.r.set_uci('firewall.@defaults[0].flow_offloading_hw', '1')
         self.r.set_uci('dhcp.lan.ra', 'server')
@@ -384,6 +417,8 @@ class AntidetectCtlTests(unittest.TestCase):
 
     def test_restart_and_disable_do_not_reenter_lock_but_manual_stop_cleans_up(self):
         r = self.r
+        r.set_uci('campus-antidetect.main.ua_rewrite', '1')
+        r.set_uci('campus-antidetect.main.upstream_doh', '1')
         self.assertEqual(r.run('apply').returncode, 0)
         self.assertNotIn('recursive lock', '\n'.join(r.calls()))
         self.assertEqual(r.calls().count('flock 9'), 1)
@@ -404,6 +439,7 @@ class AntidetectCtlTests(unittest.TestCase):
     def test_linux_flock_applies_only_after_release(self):
         import fcntl
         r = self.r
+        r.set_uci('campus-antidetect.main.ua_rewrite', '1')
         self.assertEqual(r.run('apply', real_lock=True).returncode, 0)
         self.assertIn('campus_uaproxy_redirect', r.nft.read_text(encoding='utf-8'))
         with (r.dir / 'lock').open('a') as lock:
@@ -419,6 +455,7 @@ class AntidetectCtlTests(unittest.TestCase):
 
     def test_dns_validation_failure_preserves_wan_and_fails_whole_apply(self):
         r = self.r
+        r.set_uci('campus-antidetect.main.upstream_doh', '1')
         r.dnsmasq_conf.write_bytes(DEFAULT_DNSMASQ.read_bytes())
         r.set_uci('dhcp.@dnsmasq[0].noresolv', '0')
         r.set_uci('dhcp.@dnsmasq[0].confdir', '/tmp/custom.d')
@@ -437,6 +474,7 @@ class AntidetectCtlTests(unittest.TestCase):
 
     def test_dns_commit_and_restart_failures_restore_old_configuration(self):
         r = self.r
+        r.set_uci('campus-antidetect.main.upstream_doh', '1')
         self.assertEqual(r.run('apply-dns').returncode, 0)
         before = r.dnsmasq_conf.read_bytes()
         r.set_uci('campus-antidetect.main.upstream_doh', '0')
@@ -457,6 +495,8 @@ class AntidetectCtlTests(unittest.TestCase):
 
     def test_runtime_dns_failure_and_recovery_without_restarting_proxy(self):
         r = self.r
+        r.set_uci('campus-antidetect.main.upstream_doh', '1')
+        r.set_uci('campus-antidetect.main.upstream_doh_provider', 'cn')
         (r.dir / 'probe_fail').touch()
         self.assertEqual(r.run('apply-dns').returncode, 0)
         self.assertTrue((r.dir / 'doh_running').exists())
@@ -484,8 +524,29 @@ class AntidetectCtlTests(unittest.TestCase):
         self.assertEqual(r.uci()['dhcp.@dnsmasq[0].noresolv'], '0')
         self.assertNotIn('doh-init restart', r.calls())
 
+    def test_skip_dns_probe_avoids_network_probe_while_catching_process_crash(self):
+        r = self.r
+        r.set_uci('campus-antidetect.main.upstream_doh', '1')
+        r.set_uci('campus-antidetect.main.upstream_doh_provider', 'alidns')
+        self.assertEqual(r.run('apply-dns').returncode, 0)
+        self.assertEqual(r.uci()['dhcp.@dnsmasq[0].noresolv'], '1')
+        live = (r.dir / 'live.conf').read_text(encoding='utf-8')
+        self.assertIn('server=127.0.0.1#5053', live)
+        self.assertNotIn('#5054', live)
+        r.reset_calls()
+        self.assertEqual(r.run('check-health', '--skip-dns-probe').returncode, 0)
+        self.assertFalse(any(c.startswith('probe ') for c in r.calls()),
+                         '稳态 --skip-dns-probe 巡检不应发远端 DoH 探针')
+        # 代理进程崩溃时，即使带 --skip-dns-probe 也必须立刻本地回退普通 WAN DNS
+        (r.dir / 'doh_running').unlink()
+        self.assertEqual(r.run('check-health', '--skip-dns-probe').returncode, 0)
+        self.assertEqual(r.uci()['dhcp.@dnsmasq[0].noresolv'], '0')
+        self.assertFalse((r.runtime / 'doh.ready').exists())
+
     def test_runtime_ua_listener_and_cold_boot_cleanup(self):
         r = self.r
+        r.set_uci('campus-antidetect.main.ua_rewrite', '1')
+        r.set_uci('campus-antidetect.main.upstream_doh', '1')
         self.assertEqual(r.run('apply').returncode, 0)
         r.reset_calls()
         (r.dir / 'ua_running').unlink()
@@ -524,6 +585,7 @@ class AntidetectCtlTests(unittest.TestCase):
 
     def test_failed_firewall_reload_rolls_back_and_retries(self):
         r = self.r
+        r.set_uci('campus-antidetect.main.ua_rewrite', '1')
         r.nft.write_bytes(DEFAULT_NFT.read_bytes())
         (r.dir / 'fw4_fail').touch()
         (r.dir / 'firewall_fail').touch()
@@ -570,6 +632,8 @@ class AntidetectCtlTests(unittest.TestCase):
 
     def test_doh_and_uaproxy_fail_safe_fallbacks(self):
         # 模拟先前曾启用 DoH（noresolv=1），随后代理启动失败，必须主动回退 noresolv=0 防止断网
+        self.r.set_uci('campus-antidetect.main.ua_rewrite', '1')
+        self.r.set_uci('campus-antidetect.main.upstream_doh', '1')
         self.r.set_uci('dhcp.@dnsmasq[0].noresolv', '1')
         (self.r.dir / 'doh_start_fail').write_text('')
         (self.r.dir / 'ua_start_fail').write_text('')
@@ -609,6 +673,7 @@ class AntidetectCtlTests(unittest.TestCase):
         self.assertEqual(self.r.nft.read_text(encoding='utf-8'), before)
 
     def test_refresh_dns_bypass_updates_on_wan_dns_change(self):
+        self.r.set_uci('campus-antidetect.main.upstream_doh', '1')
         self.r.run('apply')
         self.r.reset_calls()
         self.r.resolv.write_text('nameserver 10.2.3.4\n', encoding='utf-8', newline='\n')
@@ -644,6 +709,8 @@ class AntidetectCtlTests(unittest.TestCase):
         self.assertIn('已关闭', self.r.nft.read_text(encoding='utf-8'))
 
     def test_status_json_aggregates_counters_clients_and_uaproxy(self):
+        self.r.set_uci('campus-antidetect.main.ua_rewrite', '1')
+        self.r.set_uci('campus-antidetect.main.upstream_doh', '1')
         self.r.run('apply')
         (self.r.dir / 'nft_table_out').write_text(
             'table inet fw4 {\n'
@@ -760,6 +827,11 @@ start_service
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertNotIn('innerHTML', VIEW.read_text(encoding='utf-8'))
 
+    def test_wan_hygiene_disables_router_tcp_timestamps(self):
+        hygiene = (ROOT / 'files/etc/uci-defaults/97-campus-wan-hygiene').read_text(encoding='utf-8')
+        self.assertIn('net.ipv4.tcp_timestamps=0', hygiene)
+        self.assertNotIn('net.ipv4.tcp_timestamps=1', hygiene)
+
     def test_build_workflow_integrates_uaproxy_doh_and_checks(self):
         build = (ROOT / '.github/workflows/build.yml').read_text(encoding='utf-8')
         self.assertIn('go test -v ./...', build)
@@ -768,7 +840,7 @@ start_service
         self.assertIn('python3 tests/test_campus_antidetect.py', build)
         self.assertIn('--render-strict', build)
         self.assertIn('unshare --net python3 tests/test_proxy_isolation.py', build)
-        self.assertIn('www/luci-static/resources/view/campus-antidetect-v1.js', build)
+        self.assertIn('www/luci-static/resources/view/campus-antidetect-v2.js', build)
 
 
 def render_strict(target):

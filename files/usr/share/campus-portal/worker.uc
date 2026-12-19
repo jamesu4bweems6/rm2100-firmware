@@ -2,14 +2,33 @@
 
 import { readfile, unlink, stat } from 'fs';
 import { cursor } from 'uci';
-import { DIR, DEADLINE, acquire, save_file, deadline, interval, active, night_until, resume_time } from './control.uc';
+import { DIR, DEADLINE, acquire, save_file, deadline, interval, jitter, rand_range,
+	active, night_until, resume_time } from './control.uc';
 import { authenticate } from './portal.uc';
-import { clear_session, request } from './http.uc';
+import { clear_session, request, check_online } from './http.uc';
 
 const JOB = DIR + '/job';
 const HOLD = DIR + '/hold';
 let retry = 0, next = 0, until = deadline();
 let held = !!stat(HOLD);
+let online_known = false;
+
+function wait_ms(ms) {
+	sleep(ms);
+}
+
+function schedule_delay(cfg, seconds) {
+	// A long interval, failed probe or manual check must not skip a boundary.
+	if (cfg.night_pause != '0') {
+		let now = time(), d = localtime(now);
+		let cutoff = (23 * 60 + 30 - d.hour * 60 - d.min) * 60 - d.sec;
+		if (cutoff > 0 && cutoff < seconds)
+			return cutoff;
+		if (night_until(cfg, now))
+			return 1;
+	}
+	return seconds;
+}
 
 function record(info) {
 	info.updated = time();
@@ -19,6 +38,7 @@ function record(info) {
 
 function pause_night(cfg, end) {
 	retry = 0;
+	online_known = false;
 	record({ state: 'night_pause', until: end, resume: resume_time(cfg) });
 	// Re-evaluate locally after a time correction without sending a probe.
 	let left = end - time();
@@ -31,11 +51,13 @@ function run(job) {
 	let automatic = !job || job == 'apply';
 	if (job == 'apply' || job == 'login') {
 		held = false;
+		online_known = false;
 		unlink(HOLD);
 		retry = 0;
 	}
 
 	if (until > time()) {
+		online_known = false;
 		record({ state: 'cooldown', until: until });
 		return 30;
 	}
@@ -49,6 +71,7 @@ function run(job) {
 		if (held)
 			return 60;
 		if (cfg.enabled != '1') {
+			online_known = false;
 			record({ state: 'disabled' });
 			return 0;
 		}
@@ -56,12 +79,24 @@ function run(job) {
 		if (end)
 			return pause_night(cfg, end);
 		if (!active(cfg, localtime())) {
+			online_known = false;
 			record({ state: 'scheduled' });
 			return 30;
 		}
 		if (!cfg.username || !cfg.password) {
+			online_known = false;
 			record({ state: 'missing' });
-			return delay;
+			return jitter(delay);
+		}
+		// Steady-state fast path: while already known online, automatic checks
+		// verify reachability via DNS+ICMP instead of polling 3.3.3.3 every cycle.
+		if (!job && online_known) {
+			if (check_online()) {
+				retry = 0;
+				record({ state: 'online' });
+				return schedule_delay(cfg, jitter(delay));
+			}
+			online_known = false;
 		}
 	}
 
@@ -70,15 +105,34 @@ function run(job) {
 	clear_session();
 	// A request started just before 23:30 may finish after the cutoff.
 	let paused = 0;
-	let info = authenticate(action, cfg, function(url, ref, xhr, post) {
+	let info = authenticate(action, cfg, function(url, ref, mode, post) {
 		if (automatic)
 			paused = night_until(cfg, time());
-		return paused ? null : request(url, ref, xhr, post);
+		return paused ? null : request(url, ref, mode, post);
+	}, function(min_ms, max_ms) {
+		let left = rand_range(min_ms, max_ms);
+		while (left > 0) {
+			if (automatic) {
+				paused = night_until(cfg, time());
+				if (paused)
+					return false;
+			}
+			let step = left > 500 ? 500 : left;
+			wait_ms(step);
+			left -= step;
+		}
+		if (automatic) {
+			paused = night_until(cfg, time());
+			if (paused)
+				return false;
+		}
+		return true;
 	});
 	clear_session();
 	if (paused)
 		return pause_night(cfg, paused);
 
+	online_known = info.state == 'online';
 	if (info.state == 'cooldown') {
 		until = time() + info.wait;
 		info.until = until;
@@ -106,16 +160,9 @@ function run(job) {
 	record(info);
 	if (cfg.enabled != '1' || held)
 		return 0;
-	// A long interval, failed probe or manual check must not skip a boundary.
-	if (cfg.night_pause != '0') {
-		let now = time(), d = localtime(now);
-		let cutoff = (23 * 60 + 30 - d.hour * 60 - d.min) * 60 - d.sec;
-		if (cutoff > 0 && cutoff < delay)
-			delay = cutoff;
-		if (night_until(cfg, now))
-			return 1;
-	}
-	return delay;
+	if (info.state == 'cooldown')
+		return delay;
+	return schedule_delay(cfg, jitter(delay));
 }
 
 // Network operations never block rpcd. The disabled worker sleeps until a

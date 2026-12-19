@@ -29,9 +29,12 @@ function cursor() {
 """
 FAKE_HTTP = r"""
 let sent = 0;
+let online_ok = false, online_checks = 0;
+let pause_ms = 0, pause_tick = false;
 let fake_now = null, cross_cutoff = false;
 function test_time() { return fake_now ?? time(); }
 function clear_session() {}
+function check_online() { online_checks++; return online_ok; }
 function request(url) {
     sent++;
     if (cross_cutoff)
@@ -108,8 +111,34 @@ if (ARGV[0] == 'ban') {
     run('check');
     assert(sent == 21 && state().state == 'offline', 'explicit night check');
     cfg.extra_holidays = '2026-12-21';
+    pause_ms = 0;
     run(null);
-    assert(sent == 25 && state().state == 'online', 'school holiday override');
+    assert(sent == 25 && state().state == 'online' && pause_ms >= 3000, 'school holiday override + human pause');
+    // Steady-state fast path: when already online, automatic cycle uses check_online() with 0 HTTP calls to 3.3.3.3
+    online_ok = true;
+    online_checks = 0;
+    let steady_delay = run(null);
+    assert(online_checks == 1 && sent == 25 && state().state == 'online', 'steady-state avoids polling 3.3.3.3');
+    assert(steady_delay >= 59 && steady_delay <= 121, 'jittered steady-state delay');
+    // Manual check always talks to portal even while online
+    run('check');
+    assert(sent == 26 && state().state == 'offline', 'manual check bypasses steady-state fast path');
+    // Re-establish online, then simulate disconnect (check_online false -> re-login)
+    run('login');
+    assert(sent == 30 && state().state == 'online', 're-login');
+    online_ok = false;
+    pause_ms = 0;
+    run(null);
+    assert(online_checks == 2 && sent == 34 && state().state == 'online' && pause_ms >= 3000, 'offline triggers full re-login');
+    // Pause crossing night cutoff must abort before quickauth.do
+    cfg.extra_holidays = '';
+    online_known = false;
+    fake_now = cutoff - 2;
+    pause_tick = true;
+    let before_abort = sent;
+    run(null);
+    pause_tick = false;
+    assert(sent == before_abort + 3 && state().state == 'night_pause', 'pause crossing cutoff aborts before quickauth');
 }
 """
 RPC_TEST = r"""
@@ -157,16 +186,24 @@ def stage(base):
     worker = (MODULE / 'worker.uc').read_text(encoding='utf-8').split('while (true) {')[0]
     worker = re.sub(r'\btime\(\)', 'test_time()', worker)
     worker = worker.replace("import { cursor } from 'uci';", FAKE_UCI)
-    worker = worker.replace("import { clear_session, request } from './http.uc';", FAKE_HTTP)
+    worker = worker.replace("import { clear_session, request, check_online } from './http.uc';", FAKE_HTTP)
+    worker = worker.replace("function wait_ms(ms) {\n\tsleep(ms);\n}",
+                            "function wait_ms(ms) {\n\tpause_ms += ms;\n\tif (pause_tick && fake_now != null) fake_now++;\n}")
+    assert "sleep(ms);" not in worker
     (base / 'worker.uc').write_text(worker + WORKER_TEST, encoding='utf-8', newline='\n')
     # Exercise the actual curl configuration writer without opening a connection.
     http = (MODULE / 'http.uc').read_text(encoding='utf-8')
     http = http.replace("import { popen, readfile, unlink } from 'fs';", r"""
+let captured = [];
 function popen(cmd, mode) {
     return {
         write: function(input) {
-            assert(index(input, 'user-agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CampusPortal/1.0"\n') >= 0,
-                   'missing desktop User-Agent');
+            push(captured, input);
+            assert(index(input, 'CampusPortal/') < 0, 'must not send script UA');
+            assert(index(input, 'user-agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"\n') >= 0,
+                   'missing realistic desktop Chrome User-Agent');
+            assert(index(input, 'header = "Accept-Language: zh-CN,zh;q=0.9"\n') >= 0,
+                   'missing Accept-Language');
             return length(input);
         },
         close: () => 0
@@ -179,10 +216,17 @@ function unlink(path) {}
     (base / 'http.uc').write_text(http, encoding='utf-8', newline='\n')
     (base / 'transport.uc').write_text("""
 import { request } from './http.uc';
-for (let path in ['/', '/portal.do', '/PortalJsonAction.do', '/quickauth.do', '/quickauthdisconn.do']) {
-    let response = request('http://example.invalid' + path, 'http://example.invalid/',
-                           path != '/' && path != '/portal.do', path == '/quickauthdisconn.do' ? 'test=1' : null);
-    assert(response?.status == 200, 'transport failed');
+for (let item in [
+    { path: '/', mode: 'nav', post: null },
+    { path: '/portal.do', mode: 'nav', post: null },
+    { path: '/css/app.css', mode: 'css', post: null },
+    { path: '/js/app.js', mode: 'js', post: null },
+    { path: '/PortalJsonAction.do', mode: 'xhr', post: null },
+    { path: '/quickauth.do', mode: true, post: null },
+    { path: '/quickauthdisconn.do', mode: 'xhr', post: 'test=1' }
+]) {
+    let response = request('http://example.invalid' + item.path, 'http://example.invalid/', item.mode, item.post);
+    assert(response?.status == 200, 'transport failed for ' + item.path);
 }
 """, encoding='utf-8', newline='\n')
     rpc = RPC.read_text(encoding='utf-8').replace("import { cursor } from 'uci';", FAKE_UCI)

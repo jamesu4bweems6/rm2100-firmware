@@ -4,13 +4,13 @@
 'require ui';
 'require poll';
 
-// 校园网多设备反检测与诊断页（campus-antidetect-v1）
+// 校园网多设备反检测与诊断页（campus-antidetect-v2）
 // 文件名带版本号以绕过固件固定 mtime 导致的浏览器缓存；所有节点均经 E() 安全构造，避免直接 HTML 字符串拼接。
 var CTL = '/usr/libexec/campus-antidetect/ctl';
 
 var CHAIN_META = [
 	[ 'ttl_postrouting',  'TTL / HopLimit 归一',    '对抗跃点数/多系统初始 TTL 混合检测（WAN 出向）' ],
-	[ 'tcpts_strip',      'TCP Timestamp 剥离',     'SYN 剥离时间戳选项，对抗多设备晶振时钟偏移检测' ],
+	[ 'tcpts_strip',      'TCP Timestamp 剥离（实验）', 'SYN 剥离时间戳（注入 10+ 连续 NOP，仅排查时钟偏移时开）' ],
 	[ 'ipid_postrouting', 'IP-ID 分片安全归一',      '仅对未分片包做全局递增或原子置零，对抗 IP-ID 熵检测' ],
 	[ 'dscp_postrouting', 'DSCP 归一 CS0',          '擦除多设备 QoS 标记差异，保留 ECN' ],
 	[ 'mss_clamp',        'TCP MSS 统一',           '消除不同系统 1400/1440/1460 MSS 指纹混合' ],
@@ -23,7 +23,7 @@ var CHAIN_META = [
 	[ 'stun_block',       'STUN / WebRTC 阻断',     '严格档：阻断常见 STUN UDP 探测端口' ],
 	[ 'dns_redirect',     'LAN DNS 53 重定向',      '劫持硬编码公共 DNS 到路由器 dnsmasq' ],
 	[ 'ntp_redirect',     'LAN NTP 123 重定向',     '统一局域网校时源到路由器 ntpd' ],
-	[ 'uaproxy_redirect', '明文 HTTP UA 重定向',    '将外网明文 HTTP 透明转交 campus-uaproxy 统一改写' ]
+	[ 'uaproxy_redirect', '明文 HTTP UA 重定向（实验）', '将外网明文 HTTP 转交 campus-uaproxy 改写（会重建 80/8080 TCP）' ]
 ];
 
 function readStatus() {
@@ -87,7 +87,7 @@ function buildDiagnostics(st) {
 			level: 'error',
 			name: '软件/硬件流卸载',
 			summary: '已开启（高风险漏网）',
-			detail: 'flow_offloading 开启后，已建立连接会绕过 nftables 的 TTL/IP-ID/TCP-TS 规则。请点击「立即应用」强制关闭。'
+			detail: 'flow_offloading 开启后，已建立连接会绕过 nftables 的 TTL/IP-ID 规则。请点击「立即重新应用」强制关闭。'
 		});
 	} else {
 		rows.push({
@@ -133,7 +133,7 @@ function buildDiagnostics(st) {
 			level: tsLoaded || !cfg.tcpts_strip ? 'ok' : 'warn',
 			name: 'L3/L4 网络与传输层',
 			summary: '已生效（TTL=' + cfg.ttl_mode + '，IP-ID=' + cfg.ipid_mode + '）',
-			detail: 'TTL 命中 ' + ((cnt.ttl_postrouting && cnt.ttl_postrouting.packets) || 0) + ' 包，TCP-TS 剥离命中 ' + ((cnt.tcpts_strip && cnt.tcpts_strip.packets) || 0) + ' 包，IP-ID 命中 ' + ((cnt.ipid_postrouting && cnt.ipid_postrouting.packets) || 0) + ' 包。'
+			detail: 'TTL 命中 ' + ((cnt.ttl_postrouting && cnt.ttl_postrouting.packets) || 0) + ' 包，IP-ID 命中 ' + ((cnt.ipid_postrouting && cnt.ipid_postrouting.packets) || 0) + ' 包' + (cfg.tcpts_strip ? ('，TCP-TS 剥离命中 ' + ((cnt.tcpts_strip && cnt.tcpts_strip.packets) || 0) + ' 包。') : '（已关闭 SYN 剥离以避免连续 NOP 指纹）。')
 		});
 	} else {
 		rows.push({
@@ -144,14 +144,14 @@ function buildDiagnostics(st) {
 		});
 	}
 
-	// 4. 明文 HTTP UA 改写
+	// 4. 明文 HTTP UA 改写（实验项）
 	var uaRedirect = cnt.uaproxy_redirect && cnt.uaproxy_redirect.loaded;
 	if (uaRedirect && !rt.uaproxy_running) {
 		rows.push({ level: 'error', name: '明文 HTTP UA 改写', summary: '重定向仍在，代理未监听', detail: '明文 HTTP 可能暂时中断，请检查防火墙重载状态。' });
 	} else if (!cfg.enabled || !cfg.ua_rewrite) {
-		rows.push({ level: 'muted', name: '明文 HTTP UA 改写', summary: '未开启', detail: '未拦截明文 HTTP 请求头，多系统手机/电脑 App 仍会暴露各自 User-Agent。' });
+		rows.push({ level: 'muted', name: '明文 HTTP UA 改写', summary: '未开启（默认）', detail: '默认关闭以避免透明代理重建 80/8080 连接暴露 Linux 协议栈；仅在怀疑明文 HTTP UA 触发多设备限制时按需开启。' });
 	} else if (!rt.uaproxy_installed) {
-		rows.push({ level: 'error', name: '明文 HTTP UA 改写', summary: '缺少程序', detail: '未找到 /usr/sbin/campus-uaproxy，请刷入完整 v2.17.1 固件。' });
+		rows.push({ level: 'error', name: '明文 HTTP UA 改写', summary: '缺少程序', detail: '未找到 /usr/sbin/campus-uaproxy，请刷入完整 v2.17.2 固件。' });
 	} else if (!rt.uaproxy_running) {
 		rows.push({ level: 'warn', name: '明文 HTTP UA 改写', summary: '进程未运行（已自动跳过重定向防断流）', detail: '请点击「立即重新应用」拉起 campus-uaproxy。' });
 	} else {
@@ -171,8 +171,8 @@ function buildDiagnostics(st) {
 		rows.push({
 			level: cfg.doh_block ? 'ok' : 'warn',
 			name: 'DNS 与上游加密 DoH',
-			summary: cfg.doh_block ? '客户端 DoH 已拦，上游为普通 DNS' : '仅做 53 重定向',
-			detail: '当前 WAN DNS：' + ((rt.wan_dns && rt.wan_dns.length) ? rt.wan_dns.join(', ') : '未获取') + '。若怀疑上游 DNS 识别 Apple/Android/Windows 混合域名，建议开启上游加密 DoH。'
+			summary: cfg.doh_block ? '客户端 DoH 已拦，上游为校园 DNS（默认）' : '仅做 53 重定向',
+			detail: '当前 WAN DNS：' + ((rt.wan_dns && rt.wan_dns.length) ? rt.wan_dns.join(', ') : '未获取') + '。默认直连校园网 DNS，避免无校内 DNS 解析被判代理。'
 		});
 	} else if (!rt.doh_installed) {
 		rows.push({ level: 'warn', name: 'DNS 与上游加密 DoH', summary: '未安装 https-dns-proxy', detail: '已回退普通上游 DNS 以防断网。' });
@@ -188,7 +188,7 @@ function buildDiagnostics(st) {
 			level: 'warn',
 			name: 'DNS 与上游加密 DoH',
 			summary: 'DoH 暂不可用，使用普通 DNS',
-			detail: '后台会定期检查本地代理，解析恢复后自动切回。'
+			detail: '后台会在恢复期按退避间隔检查本地代理，解析恢复后自动切回。'
 		});
 	}
 
@@ -380,12 +380,12 @@ return view.extend({
 			}, [ '兼容档（最少误伤）' ]),
 			E('button', {
 				'class': 'btn cbi-button cbi-button-apply',
-				'click': function(ev) { return self.execAction([ 'profile', 'balanced' ], '已切换到「平衡推荐档」并应用全套纯路由反检测。', ev.currentTarget); }
+				'click': function(ev) { return self.execAction([ 'profile', 'balanced' ], '已切换到「平衡推荐档」（纯网络层安全基线）。', ev.currentTarget); }
 			}, [ '平衡推荐（默认）' ]),
 			E('button', {
 				'class': 'btn cbi-button cbi-button-negative',
-				'click': function(ev) { return self.execAction([ 'profile', 'strict' ], '已切换到「严格档」（已开启流数上限、STUN 与 IGMP 阻断）。', ev.currentTarget); }
-			}, [ '严格档（强检测排查）' ]),
+				'click': function(ev) { return self.execAction([ 'profile', 'strict' ], '已切换到「严格档」（已开启透明代理、上游 DoH、TS 剥离与流数/STUN/IGMP 限制）。', ev.currentTarget); }
+			}, [ '严格档（实验排查）' ]),
 			E('button', {
 				'class': 'btn cbi-button cbi-button-action',
 				'click': function(ev) { return self.execAction([ 'apply' ], '已重新校验并应用全部反检测规则与服务。', ev.currentTarget); }
@@ -420,7 +420,7 @@ return view.extend({
 				[ 'zero', 'RFC 6864 原子包置零（仅 DF=1 且未分片）' ],
 				[ 'off',  '关闭' ]
 			]), '已显式跳过分片包，避免破坏 IPv4 分片重组。'),
-			this.makeRow('TCP Timestamp 剥离', this.makeCheckbox('tcpts_strip', '在 WAN 出向 SYN 上剥离 TCP Timestamp 选项'), '消除多台设备开机时长与晶振时钟偏移特征，且与 Windows 10/11 默认关闭时间戳一致。'),
+			this.makeRow('TCP Timestamp 剥离', this.makeCheckbox('tcpts_strip', '在 WAN 出向 SYN 上剥离 TCP Timestamp 选项（实验项，默认关）'), '路由器自身已通过 sysctl 干净关闭 tcp_timestamps；对转发流使用 nft 剥离会原地填入 10+ 连续 NOP 字节，可能被部分校园网 DPI 反判为中间盒改包，仅在怀疑多设备时钟偏移检测时开启。'),
 			this.makeRow('TCP MSS 统一', this.makeCheckbox('mss_clamp', '统一 clamp SYN MSS 到路径 MTU'), '消除 Windows(1460) / iOS(1440) / Android(1400-1440) 混合指纹。'),
 			this.makeRow('DSCP 归一', this.makeCheckbox('dscp_normalize', '出方向 DSCP 统一置零（CS0，保留 ECN）')),
 			this.makeRow('强制关闭流卸载', this.makeCheckbox('disable_offload', '保持 flow_offloading 与 flow_offloading_hw 关闭'), '开启流卸载会让已建立连接绕过全部 nftables 反检测规则。'),
@@ -429,17 +429,17 @@ return view.extend({
 			E('h4', { 'style': 'margin-top:16px' }, [ '2. DNS、DoH 拦截与上游加密 DNS' ]),
 			this.makeRow('强制 LAN DNS 重定向', this.makeCheckbox('dns_redirect', '劫持 LAN 53 端口 TCP/UDP 到路由器 dnsmasq')),
 			this.makeRow('拦截客户端 DoH / 私密中继', this.makeCheckbox('doh_block', '拦截常见公共 DoH 域名与解析器 443 端口，下发 Firefox/iCloud 禁用金丝雀'), '防止手机/浏览器绕过路由器 DNS。'),
-			this.makeRow('路由器上游加密 DNS（DoH）', this.makeCheckbox('upstream_doh', '启用 https-dns-proxy 加密路由器出站 DNS 查询'), '防止校园网从明文 DNS 同时看到 Apple/Android/Windows 系统域名；代理未就绪时自动回退普通 DNS 防止断网。'),
+			this.makeRow('路由器上游加密 DNS（DoH）', this.makeCheckbox('upstream_doh', '启用 https-dns-proxy 加密路由器出站 DNS 查询（实验项，默认关）'), '开启后会绕过校园网 DNS，部分校园网网关会把「无校内 DNS 解析 + 直连公网 DoH」识别为代理行为；仅在怀疑上游明文 DNS 识别多系统域名时按需开启。'),
 			this.makeRow('上游 DoH 服务商', this.makeSelect('upstream_doh_provider', [
-				[ 'cn',         '阿里 DNS + 腾讯 DNSPod 双上游（国内推荐）' ],
-				[ 'alidns',     '仅阿里 DNS（dns.alidns.com）' ],
-				[ 'dnspod',     '仅腾讯 DNSPod（doh.pub）' ],
+				[ 'alidns',     '阿里 DNS（dns.alidns.com，单上游推荐）' ],
+				[ 'dnspod',     '腾讯 DNSPod（doh.pub，单上游）' ],
+				[ 'cn',         '阿里 DNS + 腾讯 DNSPod 双上游（高冗余，连接数翻倍）' ],
 				[ 'cloudflare', 'Cloudflare（cloudflare-dns.com）' ]
 			])),
-			this.makeRow('校园网直连例外域名', this.makeText('doh_bypass_domains', 'edu.cn', '360px'), '空格或逗号分隔。匹配域名直接走 WAN DHCP 分配的校园 DNS，保证校内网与门户域名可解析。'),
+			this.makeRow('校园网直连例外域名', this.makeText('doh_bypass_domains', 'edu.cn', '360px'), '空格或逗号分隔。开启上游 DoH 时，匹配域名直连 WAN DHCP 分配的校园 DNS。'),
 
-			E('h4', { 'style': 'margin-top:16px' }, [ '3. 明文 HTTP User-Agent 统一改写（campus-uaproxy）' ]),
-			this.makeRow('透明 HTTP UA 改写', this.makeCheckbox('ua_rewrite', '拦截 LAN → WAN 明文 HTTP 并将 User-Agent 统一伪装为单系统'), '非 HTTP 协议（TLS/二进制/服务器先发包）自动毫秒级零修改透传；已自动绕过内网段与 3.3.3.3/10.1.110.2 认证地址，且尊重「WiFi 仅内网」规则。'),
+			E('h4', { 'style': 'margin-top:16px' }, [ '3. 明文 HTTP User-Agent 统一改写（campus-uaproxy，实验项）' ]),
+			this.makeRow('透明 HTTP UA 改写', this.makeCheckbox('ua_rewrite', '拦截 LAN → WAN 明文 HTTP 并将 User-Agent 统一伪装为单系统（实验项，默认关）'), '透明代理会由路由器 Linux 协议栈重新发起 80/8080 连接，与终端原生 443 连接并存时可能在单设备下暴露双 OS 协议栈；仅在确认校方靠明文 HTTP UA 检出多设备时按需开启。'),
 			this.makeRow('UA 伪装预设', this.makeSelect('ua_preset', [
 				[ 'windows', 'Windows 10/11 Chrome 桌面版（与 TTL=128 一致，推荐）' ],
 				[ 'macos',   'macOS Chrome 桌面版（与 TTL=64 配套）' ],
@@ -453,7 +453,7 @@ return view.extend({
 				this.makeText('ua_ports', '80 8080', '160px'),
 				E('span', {}, [ '本地代理端口：' ]),
 				this.makeText('ua_listen_port', '10880', '90px')
-			]), '默认拦截外网 TCP 80 与 8080；非 HTTP 流量自动透传。'),
+			]), '开启透明 UA 改写时拦截的外网 TCP 端口；非 HTTP 流量自动透传。'),
 
 			E('h4', { 'style': 'margin-top:16px' }, [ '4. 协议卫生、速率平滑与严格档选项' ]),
 			this.makeRow('QUIC 快速回退', this.makeCheckbox('quic_block', '拒绝 LAN → WAN UDP/443（QUIC/HTTP3）'), '强制浏览器快速回退 TCP TLS，减少 UDP+TCP 混合特征。'),
@@ -492,7 +492,7 @@ return view.extend({
 		return E([], [
 			E('h2', { 'name': 'content' }, [ '校园网防检测与诊断' ]),
 			E('div', { 'class': 'cbi-map-descr' }, [
-				'统一管理防火墙、DNS 和明文 HTTP 代理。后台每轮间隔 15 秒检查本地代理，故障时可能出现短暂中断。DoH 无法解析时会尝试恢复普通 WAN DNS，期间上游查询可能使用明文。'
+				'默认启用纯网络层防检测基线，不开启透明代理、上游 DoH 与 SYN 时间戳改包，避免在单设备下反而暴露代理或中间盒特征。按需开启进阶项后，后台会在代理异常时自动安全回退，稳态下不再高频轮询外部地址。'
 			]),
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, [ '实时漏网自检与运行状态' ]),
@@ -507,10 +507,10 @@ return view.extend({
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, [ '未知检测方式逐层排查指引' ]),
 				E('ol', { 'style': 'margin:8px 0 0 20px;line-height:1.7' }, [
-					E('li', {}, [ '先确认上方自检表全绿：尤其是「软件/硬件流卸载」必须关闭、「fw4guard」未隔离规则。' ]),
-					E('li', {}, [ '正常连接手机+电脑上网几分钟后，观察「明文 HTTP UA 改写」是否捕获到 Android/iOS/Windows 混合 UA，以及 TTL/TCP-TS/DoH 计数是否在增长。' ]),
-					E('li', {}, [ '若「平衡推荐」仍触发限制，尝试切到「严格档」或将 TTL 在 128 与 64 之间切换测试（并配合「校园网 MAC」克隆电脑网卡 MAC，注意封禁冷却期内不要反复重试）。' ]),
-					E('li', {}, [ '若严格档下纯浏览器/微信使用仍被踢，说明校方可能已启用 HTTPS TLS 指纹（JA3/JA4）或微信/QQ/抖音私有协议深度检测，需进一步配合外部加密隧道分流（本模块已预留扩展字段，详见仓库 docs/anti-detection-reference.md）。' ])
+					E('li', {}, [ '先确认上方自检表正常：尤其是「软件/硬件流卸载」必须关闭、「fw4guard」未隔离规则、TTL 与 IP-ID 计数在增长。' ]),
+					E('li', {}, [ '默认「平衡推荐」只启用纯网络层卫生规则，先单台电脑验证稳定不封禁，再接入第二台设备测试。' ]),
+					E('li', {}, [ '仅在多设备同时在线仍被限制时，再逐项单独试开「透明 HTTP UA 改写」「上游加密 DNS」或「TCP Timestamp 剥离」（切勿一次性全开，以便定位哪一项在当前校园网会产生反作用；冷却期内不要反复重试或频繁换 MAC）。' ]),
+					E('li', {}, [ '若纯 HTTPS/微信使用仍被踢，说明校方可能已启用 TLS 指纹（JA3/JA4）或私有协议深度检测，需配合外部加密隧道分流（详见仓库 docs/anti-detection-reference.md）。' ])
 				])
 			])
 		]);

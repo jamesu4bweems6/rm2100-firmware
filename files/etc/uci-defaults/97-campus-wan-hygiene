@@ -32,13 +32,14 @@ cat > "$CONF" <<'SYSEOF'
 # Loaded on every boot by S11sysctl; sorts after the stock 10-default.conf so
 # these values win. Edit HERE, not with `sysctl -w` (that is lost on reboot).
 
-# --- already the stock/kernel default, re-asserted explicitly -------------
-# Both are present in OpenWrt's own /etc/sysctl.d/10-default.conf
-# (tcp_timestamps=1 at line 23, icmp_echo_ignore_broadcasts=1 at line 17) and
-# tcp_window_scaling is a kernel default. Kept so the intent is auditable in
-# one place and cannot drift if a future OpenWrt changes its defaults; they
-# are deliberately NOT the reason this file exists.
-net.ipv4.tcp_timestamps=1
+# --- router-side TCP fingerprint alignment -------------------------------
+# OpenWrt's stock /etc/sysctl.d/10-default.conf enables tcp_timestamps=1.
+# Windows 10/11 (which our TTL=128 / IP-ID / DHCP persona matches) disables
+# TCP timestamps by default. Turning tcp_timestamps=0 on the router itself
+# omits TSopt natively on router-originated connections (portal auth, optional
+# DoH / UA proxy) without leaking router uptime clock skew and without needing
+# nftables `reset tcp option timestamp` (which overwrites 10 bytes with NOPs).
+net.ipv4.tcp_timestamps=0
 net.ipv4.tcp_window_scaling=1
 net.ipv4.icmp_echo_ignore_broadcasts=1
 

@@ -15,7 +15,6 @@ mkdir -p /etc/dnsmasq.d
 /usr/libexec/campus-antidetect/ctl apply --boot >/dev/null 2>&1 ||
 	logger -t campus-antidetect "初始化未完成，请检查防火墙和 DNS 状态"
 
-/etc/init.d/campus-uaproxy enable 2>/dev/null
 /etc/init.d/campus-antidetect enable 2>/dev/null
 
 # 保留配置文件与规则状态以便后续有条件升级

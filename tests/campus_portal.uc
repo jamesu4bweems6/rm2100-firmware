@@ -1,9 +1,9 @@
 'use strict';
 
 // Only the HTTP boundary is replaced. These fixtures contain no live identifiers.
-import { authenticate } from '../files/usr/share/campus-portal/portal.uc';
+import { authenticate, extract_assets } from '../files/usr/share/campus-portal/portal.uc';
 import { request } from '../files/usr/share/campus-portal/http.uc';
-import { active, interval, valid_time, night_until, normalize_holidays } from '../files/usr/share/campus-portal/control.uc';
+import { active, interval, jitter, rand_range, valid_time, night_until, normalize_holidays } from '../files/usr/share/campus-portal/control.uc';
 
 const origin = 'http://10.1.110.2';
 const query = 'wlanuserip=10.0.0.7&wlanacname=Lab%2BAC&vlan=7&hostname=a%20b&rand=abcd&url=';
@@ -104,6 +104,60 @@ check(!active(schedule, { wday: 7, hour: 6, min: 0 }), 'exclusive end');
 check(!active(schedule, { wday: 1, hour: 22, min: 0 }), 'wrong day');
 check(active({}, { wday: 3, hour: 10, min: 0 }), 'unset weekdays');
 check(interval('') == 90 && interval('2') == 90 && interval('3600') == 3600, 'interval');
+let jvals = [];
+for (let s = 0; s < 63; s++)
+	push(jvals, jitter(90, s));
+let jmin = 999, jmax = 0;
+for (let v in jvals) {
+	if (v < jmin) jmin = v;
+	if (v > jmax) jmax = v;
+}
+check(jmin == 59 && jmax == 121, 'jitter spans both sides +-35%');
+check(rand_range(3000, 7000, 0) == 3000 && rand_range(3000, 7000, 4000) == 7000, 'rand_range bounds');
+
+// Same-origin static asset extraction and browser prelude simulation
+let sample_html = '<link rel="stylesheet" href="/css/base.css?v=1">' +
+	'<script src="js/portalUtil.js"></script>' +
+	'<script src="http://10.1.110.2/js/extra.js#frag"></script>' +
+	'<link href="http://evil.invalid/steal.css">' +
+	'<script src="//evil.invalid/steal.js"></script>' +
+	'<script src="/../secret.js"></script>' +
+	'<img src="/banner.jpg">' +
+	'<link href="/css/base.css?v=1">';
+let assets = extract_assets(sample_html);
+check(length(assets) == 3, 'same-origin deduplicated css/js assets only');
+check(assets[0].url == origin + '/css/base.css?v=1' && assets[0].mode == 'css', 'css asset');
+check(assets[1].url == origin + '/js/portalUtil.js' && assets[1].mode == 'js', 'relative js asset');
+check(assets[2].url == origin + '/js/extra.js' && assets[2].mode == 'js', 'fragment stripped');
+
+let pcalls = [], pauses = [];
+info.portalconfig.listpasscode = '0';
+let pres = authenticate('login', cfg, function(u, ref, mode, post) {
+	push(pcalls, { url: u, ref: ref, mode: mode, post: post });
+	if (u == 'http://3.3.3.3/')
+		return page;
+	if (index(u, origin + '/portal.do?') == 0)
+		return { status: 200, body: sample_html };
+	if (index(u, origin + '/PortalJsonAction.do?') == 0)
+		return { status: 200, body: sprintf('%J', info) };
+	if (index(u, origin + '/quickauth.do?') == 0)
+		return { status: 200, body: '{"code":0}' };
+	return { status: 200, body: '' };
+}, function(lo, hi) {
+	push(pauses, [lo, hi]);
+	return true;
+});
+check(pres.state == 'online', 'prelude login succeeds');
+check(length(pcalls) == 7, 'entry + portal.do + 3 assets + json + quickauth');
+check(pcalls[2].url == origin + '/css/base.css?v=1' && pcalls[2].mode == 'css' && pcalls[2].ref == login, 'asset referer and mode');
+check(length(pauses) == 4 && pauses[3][0] == 3000 && pauses[3][1] == 7000, 'asset + pre-auth pauses');
+
+let aborted = authenticate('login', cfg, function(u) {
+	if (u == 'http://3.3.3.3/') return page;
+	if (index(u, origin + '/PortalJsonAction.do?') == 0) return { status: 200, body: sprintf('%J', info) };
+	return { status: 200, body: '<html></html>' };
+}, () => false);
+check(aborted.state == 'aborted', 'pause abort prevents credential submission');
 check(!valid_time('24:00') && valid_time('00:09'), 'time validation');
 
 function stamp(month, day, hour, minute, year) {

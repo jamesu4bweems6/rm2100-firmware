@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const source = fs.readFileSync(path.join(__dirname, '../files/www/luci-static/resources/view/campus-antidetect-v1.js'), 'utf8');
+const source = fs.readFileSync(path.join(__dirname, '../files/www/luci-static/resources/view/campus-antidetect-v2.js'), 'utf8');
 const page = new Function('view', 'E', source)({ extend: obj => obj }, (tag, attrs, children) => children);
 function render(runtime, redirect = false) {
     const rows = page.renderDiagnosticsBox({
