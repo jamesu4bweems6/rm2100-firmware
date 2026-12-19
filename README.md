@@ -3,7 +3,7 @@
 红米 RM AC2100（MediaTek MT7621A，128MB RAM / 16MB flash）专用 OpenWrt 固件，
 内置**校园网多设备检测规避**套件，通过 GitHub Actions 云端构建，本机无需 Linux 环境。
 
-**当前固件版本：v2.17.4**（刷入后 `cat /etc/campus-fix-version` 查询；LuCI 页脚也显示 `campus-fix vX.Y.Z`）
+**当前固件版本：v2.17.5**（刷入后 `cat /etc/campus-fix-version` 查询；LuCI 页脚也显示 `campus-fix vX.Y.Z`）
 
 **防检测与诊断中心**：LuCI「网络 → 防检测与诊断」统一开关各层多设备反检测规则（TTL/IP-ID/TCP Timestamp 剥离/IPv6 显式阻断/DoH 拦截/上游加密 DNS/明文 HTTP User-Agent 透明改写/流卸载检查），支持一键切换兼容/平衡/严格档位、查看实时规则命中与原始多系统 UA 统计，便于在未知检测机制下逐层排查。详见 [防检测中心说明](docs/campus-antidetect.md)。
 
@@ -133,7 +133,7 @@
 ## 使用方法
 
 1. **构建**：本仓库已配好 Actions。进 **Actions → Build RM AC2100 OpenWrt
-   firmware → Run workflow**，默认参数（24.10.2 + LuCI + Argon 主题 + 简体中文 + v2.17.4）直接 Run，
+   firmware → Run workflow**，默认参数（24.10.2 + LuCI + Argon 主题 + 简体中文 + v2.17.5）直接 Run，
    约 3-5 分钟出包。可调输入：
    - `openwrt_version`：OpenWrt 底包版本
    - `include_luci`：是否带 LuCI（false = 纯 CLI，省内存）
@@ -165,7 +165,7 @@
 ## 首次进系统检查清单
 
 ```
-cat /etc/campus-fix-version        # 默认应显示 2.17.4
+cat /etc/campus-fix-version        # 默认应显示 2.17.5
 /usr/libexec/campus-antidetect/ctl status          # 当前配置、运行状态和告警
 nft list chain inet fw4 campus_ttl_postrouting     # counter 在涨 = TTL 归一生效
 nft list chain inet fw4 campus_quic_block          # reject 计数记录 UDP/443 请求
@@ -312,6 +312,7 @@ files/
 | v2.17.2 | 修复默认模式下单设备即触发校园网「代理行为」封禁的问题：①默认「平衡推荐」收敛为纯网络层安全基线，将透明代理 `campus-uaproxy`（单机易暴露双 OS 协议栈）、上游 `https-dns-proxy` DoH（绕过校园 DNS）与 `tcpts_strip`（SYN 注入 10+ 连续 NOP）改为按需开启的实验项，且默认关闭时在首刷阶段即清除原厂 `https-dns-proxy` 自启与劫持钩子；②路由器自身改用 `net.ipv4.tcp_timestamps=0` 原生对齐 Windows 且不产生 NOP 填充；③取消 `ctl watch` 每 15 秒固定节拍 DoH 远程探测，改为仅在启用 DoH 时按 8～12 分钟随机抖动复核、进程退出时本地立即回退；④恢复 `campus-portal` v2.16 重写时缺失的反检测能力：替换 `CampusPortal/1.0` 为真实桌面 Chrome UA 并补齐导航/XHR/CSS/JS 浏览器头集、登录前拉取同源 `portal.do` 静态资源与 3～7 秒拟人停顿、已在线稳态走域名连通性保活不再每 90 秒戳 `3.3.3.3` 并附加 ±35% 随机抖动；LuCI 诊断页升级至 `campus-antidetect-v2.js`。 |
 | v2.17.3 | 门户在线缓存 10 分钟后重新核对会话，自动登录前复查运行时段和星期，重试间隔最长一小时。DoH 巡检逐端口核对监听进程，按开机时长调度，关闭服务失败时报告具体原因。补充六项回归测试。 |
 | v2.17.4 | 修复校园网「代理行为、禁用认证」应答含非标准返回码或非 JSON 正文时被误判为 `bad_reply` 导致封禁期继续重试的问题（入口页直出封禁提示亦进入静默冷却）；在线门户复核改为 45～75 分钟随机有效期以降低稳态探测频次；诊断页升级至 `campus-antidetect-v3.js` 补齐全部认证状态中文提示并修正异常状态配色（不再将 `bad_reply` 标绿）；默认 NTP 列表移除 `time.apple.com` 改用 `ntp1.tencent.com`。 |
+| v2.17.5 | 校园网认证按服务器提示完整等待，支持复合时长、超过 24 小时的限制和 HTTP 403 中的转义消息。维护提示和页面倒计时不再误触发冷却。临时服务故障会自动重试，明确的账号密码错误仍暂停。诊断页按路由器时间显示冷却是否到期。 |
 
 ## 源码回归验证
 

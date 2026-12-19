@@ -33,7 +33,7 @@ function run(action, first, answer, config, creds) {
 		if (url == 'http://10.0.0.1/')
 			return { status: 200, body: '<script>location.href="' + login + '"</script>' };
 		if (index(url, origin + '/PortalJsonAction.do?') == 0)
-			return { status: 200, body: sprintf('%J', config ?? info) };
+			return config?._raw ?? { status: 200, body: sprintf('%J', config ?? info) };
 		if (index(url, origin + '/quickauth') == 0)
 			return type(answer) == 'string' ? { status: 200, body: answer }
 				: (answer?._raw ? answer._raw : { status: 200, body: sprintf('%J', answer ?? { code: 0 }) });
@@ -80,16 +80,46 @@ let cd_null = run('login', page, { code: null, message: '发现您当前网络�
 check(cd_null.state == 'cooldown' && cd_null.wait == 1860 && cd_null.code == null, 'cooldown with null code');
 let cd_str = run('login', page, { code: 'fail', msg: '发现您当前网络环境存在代理行为,禁用认证30分钟' });
 check(cd_str.state == 'cooldown' && cd_str.wait == 1860 && cd_str.code == null, 'cooldown with non-numeric code and msg field');
+for (let message in ['', '认证失败', '发现代理行为'])
+	check(run('login', page, { code: 'fail', message, msg: '禁用认证45分钟' }).wait == 2760, 'message must not hide msg');
+check(run('login', page, { code: -1, message: '禁止认证2小时', msg: '登录失败' }).wait == 7260, 'message remains authoritative');
+check(run('login', page, { code: -1, message: '封禁10分钟', msg: '禁止认证2小时' }).wait == 7260, 'longer explicit wait wins');
 let cd_html = run('login', page, '<html>发现您当前网络环境存在代理行为,禁用认证30分钟</html>');
 check(cd_html.state == 'cooldown' && cd_html.wait == 1860, 'cooldown with non-JSON body');
 let cd_403 = run('login', page, { _raw: { status: 403, body: '发现您当前网络环境存在代理行为,禁用认证30分钟' } });
 check(cd_403.state == 'cooldown' && cd_403.wait == 1860, 'cooldown with non-200 body');
+let escaped = { status: 403, body: '{"code":0,"message":"\\u7981\\u7528\\u8ba4\\u8bc130\\u5206\\u949f"}' };
+check(run('login', page, { _raw: escaped }).wait == 1860, 'decode escaped restriction even on HTTP error');
+check(run('logout', logged, { _raw: escaped }).wait == 1860, 'logout respects escaped restriction');
+check(run('check', escaped).wait == 1860 && length(calls) == 1, 'escaped restriction at entry');
+for (let code in [0, 201])
+	check(run('login', page, { _raw: { status: 403, body: sprintf('%J', { code }) } }).state == 'bad_reply',
+	      'HTTP error must never authenticate');
+check(run('logout', logged, { _raw: { status: 500, body: '{"code":0}' } }).state == 'bad_reply', 'HTTP error cannot confirm logout');
+check(run('login', page, null, { _raw: { status: 403, body: sprintf('%J', info) } }).state == 'bad_config' && length(calls) == 3,
+      'HTTP error cannot supply login parameters');
 let cd_disc = run('login', { status: 200, body: '发现您当前网络环境存在代理行为,禁用认证30分钟' });
 check(cd_disc.state == 'cooldown' && cd_disc.wait == 1860 && length(calls) == 1, 'cooldown on entry page');
+check(run('check', { status: 503, body: '系统维护中，请稍后再试' }).state == 'maintenance', 'maintenance is not a ban');
+check(run('check', { status: 200, body: '<p>请勿禁用浏览器 Cookie</p>' }).state == 'unexpected', 'browser advice is not a ban');
+check(run('check', { status: 200, body: '页面加载超时，5秒后重试' }).state == 'unexpected', 'ignore generic page retry timer');
+check(run('login', page, '<html>系统维护中，请稍后再试</html>').state == 'maintenance', 'maintenance at auth endpoint');
+check(run('login', page, '5秒后自动返回，禁用认证30分钟').wait == 1860, 'ignore page countdown before restriction');
+check(run('login', page, '禁用认证1小时30分钟，5秒后自动返回').wait == 5460, 'sum only adjacent duration components');
+check(run('login', page, '账号已锁定 <b>2 小时 10 分钟 5 秒</b>').wait == 7865, 'HTML and spaced compound interval');
+check(run('login', page, '45分钟内禁止认证').wait == 2760, 'interval before restriction');
+check(run('login', page, '封禁期剩余48小时30分钟').wait == 174660, 'remaining block duration');
+check(run('login', page, '禁用认证，时长：2天').wait == 172860, 'labelled duration in days');
+check(run('login', page, '禁用认证48小时').wait == 172860, 'do not shorten a two-day block');
+check(run('login', page, '禁用认证99999999999999999999小时').wait == 1860, 'unrepresentable value uses safe default');
 check(run('login', page, { code: -1, message: '禁用认证0分钟' }).wait == 1860, 'zero cooldown falls back to 30m');
-check(run('login', page, { code: -1, message: '禁用认证999小时' }).wait == 86460, 'excessive cooldown capped to 24h');
+check(run('login', page, { code: -1, message: '禁用认证999小时' }).wait == 999 * 3600 + 60, 'explicit long cooldown');
 check(run('login', page, { code: -1, message: '稍后再试30秒' }).wait == 90, 'short cooldown in seconds');
+check(run('login', page, { code: 1000001, message: '系统繁忙' }).state == 'unreachable', 'temporary 7-digit error');
+check(run('login', page, { code: '10000001', message: '认证失败', msg: '网络异常' }).state == 'unreachable', 'temporary 8-digit error');
+check(run('login', page, { code: '12345678' }).state == 'bad_reply', 'unknown extended code is not a definitive denial');
 check(run('login', page, { code: '1000001', message: '密码错误' }).state == 'rejected', '7-digit numeric error code');
+check(run('login', page, { code: '10000001', message: '用户名或密码有误，请稍后再试' }).state == 'rejected', 'explicit denial overrides generic retry wording');
 check(run('login', page, { code: -1, message: '密码错误' }).state == 'rejected', 'password denial');
 check(run('login', page, { code: 237 }).state == 'binding', 'binding');
 check(run('login', page, { code: null }).state == 'bad_reply', 'null code');

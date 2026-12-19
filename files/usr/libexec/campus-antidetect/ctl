@@ -1325,6 +1325,8 @@ status_json() {
 	clients=$(read_clients_json)
 
 	printf '{'
+	# Compare portal deadlines against the same clock used by the authentication RPC.
+	printf '"now":%s,' "$(date +%s || echo null)"
 	printf '"config":{'
 	printf '"enabled":%s,' "$(json_bool "$ENABLED")"
 	printf '"profile":%s,' "$(json_str "$PROFILE")"

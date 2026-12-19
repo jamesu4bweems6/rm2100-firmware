@@ -22,12 +22,12 @@ function findSpans(node, out = []) {
     findSpans(node.children, out);
     return out;
 }
-function renderTree(runtime, redirect = false, portal = { state: 'cooldown' }) {
+function renderTree(runtime, redirect = false, portal = { state: 'cooldown' }, now) {
     return page.renderDiagnosticsBox({
         config: { enabled: true, ua_rewrite: true, upstream_doh: true, ttl_mode: '0', ipid_mode: 'off' },
         runtime: { doh_installed: true, uaproxy_installed: true, ...runtime },
         counters: { uaproxy_redirect: { loaded: redirect } },
-        portal
+        portal, now
     });
 }
 function render(runtime, redirect = false, portal = { state: 'cooldown' }) {
@@ -43,8 +43,8 @@ assert.match(render({ dns_reload_pending: true }), /DNS 上游未确认可用/);
 assert.match(render({ doh_running: true, doh_healthy: true, dnsmasq_noresolv: true }), /已加密转发/);
 assert.match(render({ doh_running: true, doh_healthy: false, dnsmasq_noresolv: false }), /使用普通 DNS/);
 
-function portalBadge(portal) {
-    const spans = findSpans(renderTree({}, false, portal));
+function portalBadge(portal, now) {
+    const spans = findSpans(renderTree({}, false, portal, now));
     return spans[spans.length - 1];
 }
 const badReply = portalBadge({ state: 'bad_reply' });
@@ -60,3 +60,17 @@ assert.match(offline.style, /#fef7e0/);
 const nightPause = portalBadge({ state: 'night_pause' });
 assert.match(nightPause.text, /夜间暂停中/);
 assert.match(nightPause.style, /#f1f3f4/);
+
+// The worker may sleep indefinitely after a manual login with auto-login disabled.
+// Reuse the same status snapshot to check the boundary on the router's clock.
+const stale = Object.freeze({ state: 'cooldown', until: 1000 });
+const active = portalBadge(stale, 999);
+assert.match(active.text, /认证冷却/);
+assert.match(active.style, /#fce8e6/);
+for (const now of [1000, 1001, undefined]) {
+    const expired = portalBadge(stale, now);
+    assert.match(expired.text, /冷却已到期/);
+    assert.match(expired.style, /#fef7e0/);
+}
+assert.match(portalBadge({ state: 'cooldown' }, 1001).style, /#fce8e6/);
+assert.match(portalBadge({ state: 'night_pause', until: 1000 }, 1001).text, /夜间暂停中/);

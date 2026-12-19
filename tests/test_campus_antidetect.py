@@ -851,6 +851,8 @@ class AntidetectCtlTests(unittest.TestCase):
         self.assertEqual(len(data['clients']), 2)
         self.assertEqual(data['runtime']['uaproxy_stats']['http_rewritten'], 19)
         self.assertEqual(data['portal']['state'], 'online')
+        self.assertIsInstance(data['now'], int)
+        self.assertGreater(data['now'], 0)
 
 
 class FileAndWorkflowTests(unittest.TestCase):

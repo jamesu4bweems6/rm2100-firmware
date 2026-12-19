@@ -29,6 +29,7 @@ function cursor() {
 """
 FAKE_HTTP = r"""
 let sent = 0, submissions = 0, portal_user = null;
+let entry_reply = null, reply_status = 200;
 let online_ok = false, online_checks = 0;
 let pause_ms = 0, pause_tick = false;
 let fake_now = null, fake_mono = 100, cross_cutoff = false;
@@ -39,6 +40,8 @@ function request(url) {
     sent++;
     if (cross_cutoff)
         fake_now++;
+    if (url == 'http://3.3.3.3/' && entry_reply)
+        return entry_reply;
     if (url == 'http://3.3.3.3/' && portal_user)
         return {status:302, location:'http://10.1.110.2/portalLogout.do?wlanuserip=1&wlanacname=ac&username=' + portal_user};
     if (url == 'http://3.3.3.3/')
@@ -47,7 +50,7 @@ function request(url) {
         return {status:200, body:'{"authByRas":false,"portalForm":{"wlanuserip":"1","wlanacname":"ac","mac":"a"},"serverForm":{"serverip":"2","portalVer":0},"portalconfig":{"id":1,"timestamp":2,"uuid":"3"}}'};
     if (index(url, 'quickauth') >= 0) {
         submissions++;
-        return {status:200, body:readfile('reply')};
+        return {status:reply_status, body:readfile('reply')};
     }
     return {status:200};
 }
@@ -120,6 +123,43 @@ if (ARGV[0] == 'expiry') {
     writefile('reply', '{"code":0}');
     run(null);
     assert(retry == 0 && state().state == 'online', 'success clears backoff');
+} else if (ARGV[0] == 'transient') {
+    entry_reply = {status:503, body:'系统维护中，请稍后再试'};
+    tick();
+    assert(state().state == 'maintenance' && !deadline() && !held && retry == 90,
+           'maintenance must not persist a cooldown');
+    entry_reply = null;
+    writefile('reply', '{"code":1000001,"message":"系统繁忙"}');
+    fake_mono = next;
+    tick();
+    assert(submissions == 1 && state().state == 'unreachable' && retry == 180 && next > fake_mono,
+           'temporary error should back off');
+    assert(!stat(HOLD) && !deadline(), 'temporary error must not pause automatic login');
+    writefile('reply', '{"code":0}');
+    fake_mono = next;
+    tick();
+    assert(submissions == 2 && state().state == 'online' && retry == 0, 'automatic recovery without manual login');
+} else if (ARGV[0] == 'long_ban') {
+    fake_now = 1800000000;
+    reply_status = 403;
+    writefile('reply', '{"message":"","msg":"5秒后自动返回，\\u7981\\u7528\\u8ba4\\u8bc148\\u5c0f\\u65f630分钟"}');
+    tick();
+    let end = fake_now + 48 * 3600 + 30 * 60 + 60;
+    assert(state().state == 'cooldown' && deadline() == end && state().until == end, 'persist full HTTP 403 wait');
+    reply_status = 200;
+    writefile('reply', '{"code":0}');
+    fake_now += 86461;
+    fake_mono += 86461;
+    tick();
+    assert(sent == 4 && deadline() == end, 'no automatic request after 24 hours');
+    fake_now = end - 1;
+    writefile(JOB, 'login');
+    tick();
+    assert(sent == 4 && state().state == 'cooldown', 'manual login cannot shorten cooldown');
+    fake_now = end;
+    writefile(JOB, 'login');
+    tick();
+    assert(submissions == 2 && state().state == 'online' && !deadline(), 'resume exactly at expiry');
 } else if (ARGV[0] == 'ban') {
     writefile('reply', '{"code":"-1","message":"禁用认证30分钟"}');
     tick();
@@ -132,7 +172,7 @@ if (ARGV[0] == 'expiry') {
     unlink(DEADLINE);
     unlink(DIR + '/until');
     until = 0;
-    writefile('reply', '{"code":"fail","message":"发现您当前网络环境存在代理行为,禁用认证30分钟"}');
+    writefile('reply', '{"code":"fail","message":"认证失败","msg":"发现您当前网络环境存在代理行为,禁用认证30分钟"}');
     tick();
     assert(sent == 4 && state().state == 'cooldown', 'non-numeric code ban must not fall through to bad_reply');
     assert(deadline() >= time() + 1858, 'non-standard ban not persisted');
@@ -223,6 +263,10 @@ writefile('cmdline', '/usr/bin/ucode\x00/usr/share/campus-portal/worker.uc');
 writefile('config', '');
 let api = loadfile('./rpc.uc')()['campus.portal'];
 assert(api.status.call().running, 'worker detection');
+writefile('status', sprintf('%J', {state:'cooldown', until:time()+3600}));
+assert(api.status.call().state == 'cooldown', 'RPC active cooldown');
+writefile('status', sprintf('%J', {state:'cooldown', until:time()-1}));
+assert(api.status.call().state == 'expired', 'RPC expires stale cooldown without a worker tick');
 assert(!api.settings.call().password && api.settings.call().has_password, 'password disclosure');
 let args = {username:'new',password:'',enabled:true,start:'',end:'',interval:90,days:'0123456'};
 assert(api.save.call({args}).error, 'old password reused for another user');
@@ -325,7 +369,8 @@ class CampusPortal(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             stage(Path(tmp))
             for cmd in (['transport.uc'], ['worker.uc', 'expiry'], ['worker.uc', 'schedule'],
-                        ['worker.uc', 'retry'], ['worker.uc', 'ban'], ['worker.uc', 'ban_nonstandard'],
+                        ['worker.uc', 'retry'], ['worker.uc', 'transient'], ['worker.uc', 'long_ban'],
+                        ['worker.uc', 'ban'], ['worker.uc', 'ban_nonstandard'],
                         ['worker.uc', 'restart'], ['check.uc']):
                 with self.subTest(command=cmd):
                     subprocess.run([UCODE, *cmd], check=True, cwd=tmp, timeout=10)

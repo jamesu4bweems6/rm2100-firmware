@@ -184,7 +184,7 @@ function buildDiagnostics(st) {
 	} else if (!cfg.enabled || !cfg.ua_rewrite) {
 		rows.push({ level: 'muted', name: '明文 HTTP UA 改写', summary: '未开启（默认）', detail: '默认关闭以避免透明代理重建 80/8080 连接暴露 Linux 协议栈；仅在怀疑明文 HTTP UA 触发多设备限制时按需开启。' });
 	} else if (!rt.uaproxy_installed) {
-		rows.push({ level: 'error', name: '明文 HTTP UA 改写', summary: '缺少程序', detail: '未找到 /usr/sbin/campus-uaproxy，请刷入完整 v2.17.4 固件。' });
+		rows.push({ level: 'error', name: '明文 HTTP UA 改写', summary: '缺少程序', detail: '未找到 /usr/sbin/campus-uaproxy，请刷入完整 v2.17.5 固件。' });
 	} else if (!rt.uaproxy_running) {
 		rows.push({ level: 'warn', name: '明文 HTTP UA 改写', summary: '进程未运行（已自动跳过重定向防断流）', detail: '请点击「立即重新应用」拉起 campus-uaproxy。' });
 	} else {
@@ -227,11 +227,15 @@ function buildDiagnostics(st) {
 
 	// 6. 门户与终端
 	var clients = st.clients || [];
-	var portalLevel = portalStateLevel(st.portal);
+	var portal = st.portal;
+	// ctl 读取的是最近一次结果。关闭自动认证后，后台可能一直没有新的检测。
+	var now = typeof st.now === 'number' ? st.now : Math.floor(Date.now() / 1000);
+	if (portal && portal.state === 'cooldown' && typeof portal.until === 'number' && portal.until <= now)
+		portal = { state: 'expired' };
 	rows.push({
-		level: portalLevel,
+		level: portalStateLevel(portal),
 		name: '在线终端与认证状态',
-		summary: 'DHCP 在线 ' + clients.length + ' 台 ｜ 认证：' + portalStateLabel(st.portal),
+		summary: 'DHCP 在线 ' + clients.length + ' 台 ｜ 认证：' + portalStateLabel(portal),
 		detail: clients.length
 			? clients.slice(0, 8).map(function(c) { return (c.host || '未知主机') + '(' + c.ip + ')'; }).join('、') + (clients.length > 8 ? ' 等' : '')
 			: '当前无 DHCP 租约记录（或终端使用静态 IP）。'

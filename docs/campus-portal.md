@@ -57,7 +57,8 @@ sha256sum -c campus-portal-addon.tar.gz.sha256 &&
 | not_desktop | 门户未返回可识别的电脑模板。未提交密码，请检查学校登录页是否有变更。 |
 | bad_config / interactive | 门户参数异常、启用了验证码或认证协议有变。请在学校页面手动处理。 |
 | rejected / binding | 检查账号、密码或设备绑定要求，处理完再登录。 |
-| cooldown | 等待页面显示的时间到期。服务将截止时间写入 `/etc/campus-auth.banuntil`，写入失败时仅在本次开机内有效。 |
+| cooldown | 自动和手动请求均暂停。按服务器提示的时长多等 60 秒，超过 24 小时也会完整等待。限制明确但时长缺失或无效时，默认等待 31 分钟。截止时间写入 `/etc/campus-auth.banuntil`，写入失败时仅在本次开机内有效。 |
+| expired | 冷却已到期，尚未重新核对会话。自动认证关闭时可点击 **仅检测** 查看最新状态。 |
 
 ## 凭据与协议
 

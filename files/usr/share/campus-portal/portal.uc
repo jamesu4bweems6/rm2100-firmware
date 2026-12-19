@@ -52,18 +52,62 @@ function redirect(response, from) {
 	return match(html, /<meta[^>]+content=["'][0-9]+;[ \t]*url=([^"' >]+)/i)?.[1];
 }
 
+function json_object(body) {
+	try {
+		let data = json(body);
+		if (type(data) == 'object')
+			return data;
+	} catch (e) { }
+	return null;
+}
+
+// Error pages can be plain text, HTML or JSON, including on HTTP 403.
+// Keep remote messages out of status, RPC and logs. They can echo user data.
+function notice(body, reply) {
+	let text = reply ? join('\n', filter([reply.message, reply.msg], s => type(s) == 'string')) : (body || '');
+	return replace(text, /<[^>]+>|&nbsp;/gi, ' ');
+}
+
+const MAINTENANCE = /不在可用|可用区间|时间段|暂停|停机|维护/;
+const RESTRICTION = '(禁用认证|禁止认证|禁止登录|代理行为|封禁|被锁定|' +
+	'(账号|帐号|账户|认证|登录)(已被|已|被)?(禁用|锁定)|(尝试|认证|登录)过于频繁)';
+const RESTRICTED = regexp(RESTRICTION);
+const PERIOD = '([0-9]+[ \t]*(天|小时|分钟|秒)[ \t]*)+';
+const WAIT_AFTER = regexp('(' + RESTRICTION + '|禁用|锁定|稍后再试)' +
+	'([ \t:]|：|期|为|((,|，)[ \t]*)?(时长|时间|剩余|还有))*' + PERIOD, 'g');
+const WAIT_BEFORE = regexp(PERIOD + '(内' + RESTRICTION + '|后(重试|再试|再登录|再认证))', 'g');
+const UNIT_SECONDS = { '天': 86400, '小时': 3600, '分钟': 60, '秒': 1 };
+
+function period_seconds(text) {
+	let total = 0;
+	for (let part in match(text, /([0-9]+)[ \t]*(天|小时|分钟|秒)/g)) {
+		if (length(part[1]) > 10)
+			return 0;
+		total += int(part[1], 10) * UNIT_SECONDS[part[2]];
+	}
+	// deadline() persists up to ten decimal digits of Unix time.
+	return total + 60 + time() <= 9999999999 ? total : 0;
+}
+
 function cooldown_info(text, code) {
-	if (type(text) != 'string' || !match(text, /禁用|禁止认证|代理行为|封禁|锁定|稍后再试|尝试过于频繁/))
+	let restricted = match(text, RESTRICTED);
+	if (!restricted && match(text, MAINTENANCE))
 		return null;
-	let duration = match(text, /([0-9]+)[ \t]*(分钟|小时|秒)/);
-	let seconds = duration ? int(duration[1], 10) *
-		(duration[2] == '小时' ? 3600 : duration[2] == '分钟' ? 60 : 1) : 1800;
-	if (seconds <= 0)
-		seconds = 1800;
-	if (seconds > 86400)
-		seconds = 86400;
-	let out = { state: 'cooldown', wait: seconds + 60 };
-	if (code != null && match(code, /^-?[0-9]{1,8}$/))
+
+	// A page refresh timer such as "5秒后重试" alone is not an account restriction.
+	// Sum adjacent units and honor the longer wait if both message fields specify one.
+	let seconds = 0;
+	for (let pattern in (restricted ? [WAIT_AFTER, WAIT_BEFORE] : [WAIT_AFTER])) {
+		for (let period in match(text, pattern) || []) {
+			let total = period_seconds(period[0]);
+			if (total > seconds)
+				seconds = total;
+		}
+	}
+	if (!restricted && !seconds)
+		return null;
+	let out = { state: 'cooldown', wait: (seconds || 1800) + 60 };
+	if (code != null)
 		out.code = code;
 	return out;
 }
@@ -82,10 +126,11 @@ function discover(request) {
 		target = redirect(response, from);
 	}
 	if (!target) {
-		let cd = cooldown_info(response.body, null);
+		let text = notice(response.body, json_object(response.body));
+		let cd = cooldown_info(text, null);
 		if (cd)
 			return cd;
-		if (match(response.body, /不在可用|可用区间|时间段|暂停|停机|维护/))
+		if (match(text, MAINTENANCE))
 			return { state: 'maintenance' };
 	}
 
@@ -100,44 +145,33 @@ function discover(request) {
 		url: target, query: parts[2], from: from };
 }
 
-function read_json(response) {
-	if (response?.status == 200) {
-		try {
-			let data = json(response.body);
-			if (type(data) == 'object')
-				return data;
-		} catch (e) { }
-	}
-	return null;
-}
-
 function result(response, logout) {
-	let reply = read_json(response);
+	let reply = json_object(response?.body);
 	let code = '' + (reply?.code ?? '');
-	let valid_code = !!match(code, /^-?[0-9]{1,8}$/);
+	let valid_code = response?.status == 200 && match(code, /^-?[0-9]{1,8}$/);
 	if (valid_code && (code == '0' || (!logout && code == '201')))
 		return { state: logout ? 'offline' : 'online', code: code };
 
-	// Keep remote messages out of status, RPC and logs. They can echo user data.
-	// Check cooldown keywords before rejecting non-standard codes or non-JSON bodies
-	// so ban notices enter silent cooldown instead of retrying as bad_reply.
-	let msg = type(reply?.message) == 'string' ? reply.message
-		: (type(reply?.msg) == 'string' ? reply.msg : '');
-	let cd = cooldown_info(msg, valid_code ? code : null)
-		|| (!reply && cooldown_info(response?.body, null));
+	let msg = notice(response?.body, reply);
+	let cd = cooldown_info(msg, valid_code ? code : null);
 	if (cd)
 		return cd;
 
 	if (!valid_code)
-		return { state: 'bad_reply' };
+		return { state: match(msg, MAINTENANCE) ? 'maintenance' : 'bad_reply' };
 	if (logout)
 		return { state: 'logout_failed', code: code };
 	if (match(code, /^23[678]$/))
 		return { state: 'binding', code: code };
-	if (match(msg, /不在可用|可用区间|时间段|停机|维护/))
+	if (match(msg, MAINTENANCE))
 		return { state: 'maintenance', code: code };
-	if (code == '-1' && match(msg, /超时|系统繁忙|网络异常/))
+	// Only a definitive denial should put the worker on hold for an extended code.
+	if (match(msg, /(密码|口令|账号|帐号|用户名)(错误|有误|不正确|不匹配|不存在)|认证被拒绝/))
+		return { state: 'rejected', code: code };
+	if (match(msg, /超时|系统繁忙|服务(器)?繁忙|网络异常|稍后再试/))
 		return { state: 'unreachable', code: code };
+	if (match(code, /^-?[0-9]{7,8}$/))
+		return { state: 'bad_reply', code: code };
 	return { state: 'rejected', code: code };
 }
 
@@ -205,7 +239,8 @@ function authenticate(action, cfg, request, pause) {
 		}
 	}
 	let url = ORIGIN + '/PortalJsonAction.do?' + q + '&viewStatus=' + (logout ? '2' : '1');
-	let info = read_json(request(url, page.url, 'xhr'));
+	let response = request(url, page.url, 'xhr');
+	let info = response?.status == 200 ? json_object(response.body) : null;
 	let client = info?.portalForm, server = info?.serverForm, config = info?.portalconfig;
 	if (!server?.serverip || server.portalVer == null || !client?.wlanuserip ||
 	    client.wlanuserip !== param(q, 'wlanuserip') || client.wlanacname !== param(q, 'wlanacname'))
