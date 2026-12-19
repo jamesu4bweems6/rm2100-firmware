@@ -9,7 +9,8 @@ import { clear_session, request, check_online } from './http.uc';
 
 const JOB = DIR + '/job';
 const HOLD = DIR + '/hold';
-const SESSION_TTL = 10 * 60;
+const SESSION_TTL_MIN = 45 * 60;
+const SESSION_TTL_MAX = 75 * 60;
 let retry = 0, next = 0, until = deadline();
 let held = !!stat(HOLD);
 let online_until = 0;
@@ -131,7 +132,7 @@ function run(job) {
 		return paused;
 
 	if (info.state == 'online')
-		online_until = clock(true)[0] + SESSION_TTL;
+		online_until = clock(true)[0] + rand_range(SESSION_TTL_MIN, SESSION_TTL_MAX);
 	if (info.state == 'cooldown') {
 		until = time() + info.wait;
 		info.until = until;

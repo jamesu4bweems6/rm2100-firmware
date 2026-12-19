@@ -26,7 +26,7 @@ INIT_AD = ROOT / 'files/etc/init.d/campus-antidetect'
 HOTPLUG = ROOT / 'files/etc/hotplug.d/iface/60-campus-antidetect'
 DEFAULTS = ROOT / 'files/etc/uci-defaults/87-campus-antidetect'
 BANNER = ROOT / 'files/etc/uci-defaults/99-campus-fix-banner'
-VIEW = ROOT / 'files/www/luci-static/resources/view/campus-antidetect-v2.js'
+VIEW = ROOT / 'files/www/luci-static/resources/view/campus-antidetect-v3.js'
 MENU = ROOT / 'files/usr/share/luci/menu.d/luci-app-campus-antidetect.json'
 ACL = ROOT / 'files/usr/share/rpcd/acl.d/luci-app-campus-antidetect.json'
 UCITRACK = ROOT / 'files/usr/share/ucitrack/campus-antidetect.json'
@@ -939,7 +939,7 @@ start_service
         self.assertIn('python3 tests/test_campus_antidetect.py', build)
         self.assertIn('--render-strict', build)
         self.assertIn('unshare --net python3 tests/test_proxy_isolation.py', build)
-        self.assertIn('www/luci-static/resources/view/campus-antidetect-v2.js', build)
+        self.assertIn('www/luci-static/resources/view/campus-antidetect-v3.js', build)
 
 
 def render_strict(target):

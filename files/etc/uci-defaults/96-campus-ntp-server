@@ -17,12 +17,12 @@ uci -q set system.ntp.interface='lan'
 # Domestic NTP servers first: openwrt.pool.ntp.org needs DNS + a working
 # international route at the exact moment WAN comes up - on campus lines
 # (pre-auth DNS dead) that routinely fails and the clock stays on RTC.
-# AliDNS/Tencent/Apple-CN all answer from inside China over UDP/123.
+# AliDNS/Tencent all answer from inside China over UDP/123 without Apple-specific DNS tells.
 uci -q delete system.ntp.server
 uci -q add_list system.ntp.server='ntp.aliyun.com'
 uci -q add_list system.ntp.server='ntp1.aliyun.com'
 uci -q add_list system.ntp.server='ntp.tencent.com'
-uci -q add_list system.ntp.server='time.apple.com'
+uci -q add_list system.ntp.server='ntp1.tencent.com'
 
 # --- timezone: Asia/Shanghai (UTC+8, no DST) ------------------------------
 # OpenWrt images ship UTC by default. zoneinfo/tzdata is NOT installed

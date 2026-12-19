@@ -35,7 +35,8 @@ function run(action, first, answer, config, creds) {
 		if (index(url, origin + '/PortalJsonAction.do?') == 0)
 			return { status: 200, body: sprintf('%J', config ?? info) };
 		if (index(url, origin + '/quickauth') == 0)
-			return { status: 200, body: sprintf('%J', answer ?? { code: 0 }) };
+			return type(answer) == 'string' ? { status: 200, body: answer }
+				: (answer?._raw ? answer._raw : { status: 200, body: sprintf('%J', answer ?? { code: 0 }) });
 		return { status: 200, body: '<html></html>' };
 	});
 }
@@ -75,6 +76,20 @@ check(run('check', page).state == 'offline' && length(calls) == 1, 'check must n
 check(run('check', { status: 200, body: '<meta http-equiv="refresh" content="0; url=' + logout + '">' }).state == 'online', 'meta redirect');
 check(run('login', page, { code: '201' }).state == 'online' && index(calls[1].url, '#') < 0, '302, fragment, code 201');
 check(run('login', page, { code: -1, message: '禁用认证30分钟' }).wait == 1860, 'cooldown');
+let cd_null = run('login', page, { code: null, message: '发现您当前网络环境存在代理行为,禁用认证30分钟' });
+check(cd_null.state == 'cooldown' && cd_null.wait == 1860 && cd_null.code == null, 'cooldown with null code');
+let cd_str = run('login', page, { code: 'fail', msg: '发现您当前网络环境存在代理行为,禁用认证30分钟' });
+check(cd_str.state == 'cooldown' && cd_str.wait == 1860 && cd_str.code == null, 'cooldown with non-numeric code and msg field');
+let cd_html = run('login', page, '<html>发现您当前网络环境存在代理行为,禁用认证30分钟</html>');
+check(cd_html.state == 'cooldown' && cd_html.wait == 1860, 'cooldown with non-JSON body');
+let cd_403 = run('login', page, { _raw: { status: 403, body: '发现您当前网络环境存在代理行为,禁用认证30分钟' } });
+check(cd_403.state == 'cooldown' && cd_403.wait == 1860, 'cooldown with non-200 body');
+let cd_disc = run('login', { status: 200, body: '发现您当前网络环境存在代理行为,禁用认证30分钟' });
+check(cd_disc.state == 'cooldown' && cd_disc.wait == 1860 && length(calls) == 1, 'cooldown on entry page');
+check(run('login', page, { code: -1, message: '禁用认证0分钟' }).wait == 1860, 'zero cooldown falls back to 30m');
+check(run('login', page, { code: -1, message: '禁用认证999小时' }).wait == 86460, 'excessive cooldown capped to 24h');
+check(run('login', page, { code: -1, message: '稍后再试30秒' }).wait == 90, 'short cooldown in seconds');
+check(run('login', page, { code: '1000001', message: '密码错误' }).state == 'rejected', '7-digit numeric error code');
 check(run('login', page, { code: -1, message: '密码错误' }).state == 'rejected', 'password denial');
 check(run('login', page, { code: 237 }).state == 'binding', 'binding');
 check(run('login', page, { code: null }).state == 'bad_reply', 'null code');

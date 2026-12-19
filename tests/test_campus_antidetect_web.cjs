@@ -1,16 +1,37 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const source = fs.readFileSync(path.join(__dirname, '../files/www/luci-static/resources/view/campus-antidetect-v2.js'), 'utf8');
-const page = new Function('view', 'E', source)({ extend: obj => obj }, (tag, attrs, children) => children);
-function render(runtime, redirect = false) {
-    const rows = page.renderDiagnosticsBox({
+const source = fs.readFileSync(path.join(__dirname, '../files/www/luci-static/resources/view/campus-antidetect-v3.js'), 'utf8');
+const page = new Function('view', 'E', source)(
+    { extend: obj => obj },
+    (tag, attrs, children) => ({ tag, attrs: attrs || {}, children: children || [] })
+);
+function flattenText(node) {
+    if (node == null) return '';
+    if (Array.isArray(node)) return node.map(flattenText).join(' ');
+    if (typeof node === 'object') return flattenText(node.children);
+    return String(node);
+}
+function findSpans(node, out = []) {
+    if (!node || typeof node !== 'object') return out;
+    if (Array.isArray(node)) {
+        node.forEach(item => findSpans(item, out));
+        return out;
+    }
+    if (node.tag === 'span') out.push({ style: node.attrs.style || '', text: flattenText(node) });
+    findSpans(node.children, out);
+    return out;
+}
+function renderTree(runtime, redirect = false, portal = { state: 'cooldown' }) {
+    return page.renderDiagnosticsBox({
         config: { enabled: true, ua_rewrite: true, upstream_doh: true, ttl_mode: '0', ipid_mode: 'off' },
         runtime: { doh_installed: true, uaproxy_installed: true, ...runtime },
         counters: { uaproxy_redirect: { loaded: redirect } },
-        portal: { state: 'cooldown' }
+        portal
     });
-    return rows.flat(Infinity).join(' ');
+}
+function render(runtime, redirect = false, portal = { state: 'cooldown' }) {
+    return flattenText(renderTree(runtime, redirect, portal));
 }
 const pending = render({ fw_reload_pending: true, dnsmasq_noresolv: true, doh_running: true }, true);
 assert.match(pending, /重载未成功/);
@@ -21,3 +42,21 @@ assert.match(pending, /认证冷却/);
 assert.match(render({ dns_reload_pending: true }), /DNS 上游未确认可用/);
 assert.match(render({ doh_running: true, doh_healthy: true, dnsmasq_noresolv: true }), /已加密转发/);
 assert.match(render({ doh_running: true, doh_healthy: false, dnsmasq_noresolv: false }), /使用普通 DNS/);
+
+function portalBadge(portal) {
+    const spans = findSpans(renderTree({}, false, portal));
+    return spans[spans.length - 1];
+}
+const badReply = portalBadge({ state: 'bad_reply' });
+assert.match(badReply.text, /认证响应无效/);
+assert.match(badReply.style, /#fce8e6/);
+assert.doesNotMatch(badReply.style, /#e6f4ea/);
+const online = portalBadge({ state: 'online' });
+assert.match(online.text, /已在线/);
+assert.match(online.style, /#e6f4ea/);
+const offline = portalBadge({ state: 'offline' });
+assert.match(offline.text, /离线/);
+assert.match(offline.style, /#fef7e0/);
+const nightPause = portalBadge({ state: 'night_pause' });
+assert.match(nightPause.text, /夜间暂停中/);
+assert.match(nightPause.style, /#f1f3f4/);

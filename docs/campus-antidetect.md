@@ -1,6 +1,6 @@
 # 校园网反检测与多设备伪装（campus-antidetect）
 
-对应固件版本：v2.17.3。管理入口：LuCI **「网络 → 防检测与诊断」**；命令行：`/usr/libexec/campus-antidetect/ctl`。
+对应固件版本：v2.17.4。管理入口：LuCI **「网络 → 防检测与诊断」**；命令行：`/usr/libexec/campus-antidetect/ctl`。
 
 ## 为什么需要分层开关与实时诊断
 

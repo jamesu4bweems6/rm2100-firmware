@@ -4,7 +4,7 @@
 'require ui';
 'require poll';
 
-// 校园网多设备反检测与诊断页（campus-antidetect-v2）
+// 校园网多设备反检测与诊断页（campus-antidetect-v3）
 // 文件名带版本号以绕过固件固定 mtime 导致的浏览器缓存；所有节点均经 E() 安全构造，避免直接 HTML 字符串拼接。
 var CTL = '/usr/libexec/campus-antidetect/ctl';
 
@@ -55,12 +55,45 @@ function profileLabel(name) {
 
 function portalStateLabel(p) {
 	if (!p || !p.state) return '未检测到状态文件';
-	if (p.state === 'online') return '已在线';
-	if (p.state === 'cooldown') return '认证冷却/封禁期（切勿反复重试或更换 MAC）';
-	if (p.state === 'offline') return '离线';
-	if (p.state === 'night_pause') return '夜间暂停中';
-	if (p.state === 'disabled') return '自动认证已关闭';
-	return String(p.state);
+	var labels = {
+		online:        '已在线',
+		cooldown:      '认证冷却/封禁期（切勿反复重试或更换 MAC）',
+		offline:       '离线',
+		night_pause:   '夜间暂停中',
+		scheduled:     '非认证时段',
+		disabled:      '自动认证已关闭',
+		checking:      '正在检测门户',
+		maintenance:   '校园网停机/维护时段',
+		missing:       '未配置账号密码',
+		expired:       '冷却已到期，待复核',
+		other_account: '在线账号不匹配',
+		unreachable:   '无法连接认证入口',
+		unexpected:    '未识别到学校登录页',
+		page_failed:   '登录页打开失败',
+		bad_config:    '门户参数异常',
+		not_desktop:   '非电脑版登录页',
+		interactive:   '需要浏览器人工验证',
+		binding:       '需要设备绑定',
+		rejected:      '认证被拒绝',
+		logout_failed: '下线未确认',
+		bad_reply:     '认证响应无效（bad_reply）',
+		error:         '认证服务异常'
+	};
+	return labels[p.state] || String(p.state);
+}
+
+function portalStateLevel(p) {
+	if (!p || !p.state) return 'warn';
+	if (p.state === 'online') return 'ok';
+	if (p.state === 'disabled' || p.state === 'night_pause' || p.state === 'scheduled' ||
+	    p.state === 'maintenance' || p.state === 'checking')
+		return 'muted';
+	if (p.state === 'cooldown' || p.state === 'bad_reply' || p.state === 'rejected' ||
+	    p.state === 'error' || p.state === 'binding' || p.state === 'not_desktop' ||
+	    p.state === 'bad_config' || p.state === 'unexpected' || p.state === 'page_failed' ||
+	    p.state === 'unreachable' || p.state === 'logout_failed')
+		return 'error';
+	return 'warn';
 }
 
 function formatFamilies(fams) {
@@ -151,7 +184,7 @@ function buildDiagnostics(st) {
 	} else if (!cfg.enabled || !cfg.ua_rewrite) {
 		rows.push({ level: 'muted', name: '明文 HTTP UA 改写', summary: '未开启（默认）', detail: '默认关闭以避免透明代理重建 80/8080 连接暴露 Linux 协议栈；仅在怀疑明文 HTTP UA 触发多设备限制时按需开启。' });
 	} else if (!rt.uaproxy_installed) {
-		rows.push({ level: 'error', name: '明文 HTTP UA 改写', summary: '缺少程序', detail: '未找到 /usr/sbin/campus-uaproxy，请刷入完整 v2.17.3 固件。' });
+		rows.push({ level: 'error', name: '明文 HTTP UA 改写', summary: '缺少程序', detail: '未找到 /usr/sbin/campus-uaproxy，请刷入完整 v2.17.4 固件。' });
 	} else if (!rt.uaproxy_running) {
 		rows.push({ level: 'warn', name: '明文 HTTP UA 改写', summary: '进程未运行（已自动跳过重定向防断流）', detail: '请点击「立即重新应用」拉起 campus-uaproxy。' });
 	} else {
@@ -194,7 +227,7 @@ function buildDiagnostics(st) {
 
 	// 6. 门户与终端
 	var clients = st.clients || [];
-	var portalLevel = !st.portal ? 'warn' : (st.portal.state === 'cooldown' ? 'error' : 'ok');
+	var portalLevel = portalStateLevel(st.portal);
 	rows.push({
 		level: portalLevel,
 		name: '在线终端与认证状态',

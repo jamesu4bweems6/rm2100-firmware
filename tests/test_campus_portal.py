@@ -68,11 +68,11 @@ if (ARGV[0] == 'expiry') {
     // A reachable external host cannot confirm which account owns the session.
     portal_user = 'other';
     fake_now += 3600;
-    fake_mono += 599;
+    fake_mono += 2699;
     run(null);
     assert(sent == 4 && online_checks == 1, 'wall clock jump must not expire a fresh session');
     fake_now -= 7200;
-    fake_mono++;
+    fake_mono += 1801;
     run(null);
     assert(sent == 5 && submissions == 1 && state().state == 'other_account',
            'successful ping must not renew a portal confirmation');
@@ -80,7 +80,7 @@ if (ARGV[0] == 'expiry') {
     run(null);
     assert(sent == 6 && state().state == 'online', 'session confirmed again');
     portal_user = null;
-    fake_mono += 600;
+    fake_mono += 4500;
     run(null);
     assert(sent == 10 && submissions == 2 && state().state == 'online',
            'expired session requires a new login even when ping succeeds');
@@ -128,6 +128,17 @@ if (ARGV[0] == 'expiry') {
     writefile(JOB, 'login');
     tick();
     assert(sent == 4, 'manual login during cooldown');
+} else if (ARGV[0] == 'ban_nonstandard') {
+    unlink(DEADLINE);
+    unlink(DIR + '/until');
+    until = 0;
+    writefile('reply', '{"code":"fail","message":"发现您当前网络环境存在代理行为,禁用认证30分钟"}');
+    tick();
+    assert(sent == 4 && state().state == 'cooldown', 'non-numeric code ban must not fall through to bad_reply');
+    assert(deadline() >= time() + 1858, 'non-standard ban not persisted');
+    writefile(JOB, 'login');
+    tick();
+    assert(sent == 4, 'manual login blocked during non-standard cooldown');
 } else {
     tick();
     assert(sent == 0 && state().state == 'cooldown', 'restart during cooldown');
@@ -314,7 +325,8 @@ class CampusPortal(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             stage(Path(tmp))
             for cmd in (['transport.uc'], ['worker.uc', 'expiry'], ['worker.uc', 'schedule'],
-                        ['worker.uc', 'retry'], ['worker.uc', 'ban'], ['worker.uc', 'restart'], ['check.uc']):
+                        ['worker.uc', 'retry'], ['worker.uc', 'ban'], ['worker.uc', 'ban_nonstandard'],
+                        ['worker.uc', 'restart'], ['check.uc']):
                 with self.subTest(command=cmd):
                     subprocess.run([UCODE, *cmd], check=True, cwd=tmp, timeout=10)
 
@@ -331,7 +343,10 @@ class CampusPortal(unittest.TestCase):
         self.assertIn("popen(CURL, 'w')", network)
         self.assertIn('--config -', network)
         self.assertNotIn('popen(', RPC.read_text(encoding='utf-8'))
-        for file in [*MODULE.glob('*.uc'), RPC, FILES / 'etc/init.d/campus-portal']:
+        ntp = (FILES / 'etc/uci-defaults/96-campus-ntp-server').read_text(encoding='utf-8')
+        self.assertNotIn('time.apple.com', ntp)
+        for file in [*MODULE.glob('*.uc'), RPC, FILES / 'etc/init.d/campus-portal',
+                     FILES / 'etc/uci-defaults/96-campus-ntp-server']:
             self.assertNotIn(b'\r', file.read_bytes())
 
 

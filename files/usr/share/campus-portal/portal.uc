@@ -52,6 +52,22 @@ function redirect(response, from) {
 	return match(html, /<meta[^>]+content=["'][0-9]+;[ \t]*url=([^"' >]+)/i)?.[1];
 }
 
+function cooldown_info(text, code) {
+	if (type(text) != 'string' || !match(text, /禁用|禁止认证|代理行为|封禁|锁定|稍后再试|尝试过于频繁/))
+		return null;
+	let duration = match(text, /([0-9]+)[ \t]*(分钟|小时|秒)/);
+	let seconds = duration ? int(duration[1], 10) *
+		(duration[2] == '小时' ? 3600 : duration[2] == '分钟' ? 60 : 1) : 1800;
+	if (seconds <= 0)
+		seconds = 1800;
+	if (seconds > 86400)
+		seconds = 86400;
+	let out = { state: 'cooldown', wait: seconds + 60 };
+	if (code != null && match(code, /^-?[0-9]{1,8}$/))
+		out.code = code;
+	return out;
+}
+
 function discover(request) {
 	let from = ENTRY;
 	let response = request(from);
@@ -65,8 +81,13 @@ function discover(request) {
 			return { state: 'unreachable' };
 		target = redirect(response, from);
 	}
-	if (!target && match(response.body, /不在可用|可用区间|时间段|暂停|停机|维护/))
-		return { state: 'maintenance' };
+	if (!target) {
+		let cd = cooldown_info(response.body, null);
+		if (cd)
+			return cd;
+		if (match(response.body, /不在可用|可用区间|时间段|暂停|停机|维护/))
+			return { state: 'maintenance' };
+	}
 
 	target = split(target || '', '#')[0];
 	if (index(target, ORIGIN + '/') != 0)
@@ -90,21 +111,25 @@ function read_json(response) {
 	return null;
 }
 
-function result(reply, logout) {
+function result(response, logout) {
+	let reply = read_json(response);
 	let code = '' + (reply?.code ?? '');
-	if (!match(code, /^-?[0-9]{1,6}$/))
-		return { state: 'bad_reply' };
-	if (code == '0' || (!logout && code == '201'))
+	let valid_code = !!match(code, /^-?[0-9]{1,8}$/);
+	if (valid_code && (code == '0' || (!logout && code == '201')))
 		return { state: logout ? 'offline' : 'online', code: code };
 
 	// Keep remote messages out of status, RPC and logs. They can echo user data.
-	let msg = type(reply.message) == 'string' ? reply.message : '';
-	if (match(msg, /禁用|禁止认证|代理行为|封禁|锁定|稍后再试|尝试过于频繁/)) {
-		let duration = match(msg, /([0-9]+)[ \t]*(分钟|小时|秒)/);
-		let seconds = duration ? int(duration[1], 10) *
-			(duration[2] == '小时' ? 3600 : duration[2] == '分钟' ? 60 : 1) : 1800;
-		return { state: 'cooldown', code: code, wait: seconds + 60 };
-	}
+	// Check cooldown keywords before rejecting non-standard codes or non-JSON bodies
+	// so ban notices enter silent cooldown instead of retrying as bad_reply.
+	let msg = type(reply?.message) == 'string' ? reply.message
+		: (type(reply?.msg) == 'string' ? reply.msg : '');
+	let cd = cooldown_info(msg, valid_code ? code : null)
+		|| (!reply && cooldown_info(response?.body, null));
+	if (cd)
+		return cd;
+
+	if (!valid_code)
+		return { state: 'bad_reply' };
 	if (logout)
 		return { state: 'logout_failed', code: code };
 	if (match(code, /^23[678]$/))
@@ -194,7 +219,7 @@ function authenticate(action, cfg, request, pause) {
 			portaltype: param(q, 'portaltype'), userid: cfg.username, mac: mac,
 			groupId: param(q, 'groupId') || (info.groupId ?? '')
 		});
-		return result(read_json(request(ORIGIN + '/quickauthdisconn.do', page.url, 'xhr', post)), true);
+		return result(request(ORIGIN + '/quickauthdisconn.do', page.url, 'xhr', post), true);
 	}
 
 	if (!config?.timestamp || !config.uuid || config.id == null || !mac)
@@ -216,7 +241,7 @@ function authenticate(action, cfg, request, pause) {
 		timestamp: config.timestamp, uuid: config.uuid, portaltype: '0',
 		hostname: param(q, 'hostname'), bindCtrlId: ''
 	});
-	return result(read_json(request(ORIGIN + '/quickauth.do?' + data, page.url, 'xhr')), false);
+	return result(request(ORIGIN + '/quickauth.do?' + data, page.url, 'xhr'), false);
 }
 
 export { authenticate, extract_assets };
