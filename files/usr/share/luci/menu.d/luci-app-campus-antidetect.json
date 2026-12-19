@@ -1,0 +1,13 @@
+{
+	"admin/network/campus-antidetect": {
+		"title": "防检测与诊断",
+		"order": 76,
+		"action": {
+			"type": "view",
+			"path": "campus-antidetect-v1"
+		},
+		"depends": {
+			"acl": [ "luci-app-campus-antidetect" ]
+		}
+	}
+}

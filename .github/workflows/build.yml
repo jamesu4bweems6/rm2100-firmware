@@ -14,7 +14,7 @@ on:
       fw_version:
         description: "Firmware version stamp (written to /etc/campus-fix-version and artifact name)"
         required: false
-        default: "2.16.2"
+        default: "2.17.0"
 
 env:
   PROFILE: xiaomi_redmi-router-ac2100
@@ -26,6 +26,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Setup Go for campus-uaproxy
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache: false
 
       - name: Free up disk space
         run: |
@@ -72,6 +78,7 @@ jobs:
 
       - name: Test campus overlay regressions
         run: |
+          (cd cmd/campus-uaproxy && go test -v ./...)
           python3 tests/test_review_fixes.py
           python3 tests/test_native_ucode.py
           python3 tests/test_campus_portal.py
@@ -82,6 +89,7 @@ jobs:
           python3 tests/test_lan_transfer_daemon.py
           python3 tests/test_remote_wol.py
           python3 tests/test_wifi_lanonly.py
+          python3 tests/test_campus_antidetect.py
 
       - name: Test LAN transfer on real uhttpd, native ucode and STUN in real browsers
         run: |
@@ -193,8 +201,18 @@ jobs:
           chmod 0600 ib/files/etc/config/remote-wol
           chmod 0755 ib/files/usr/libexec/wifi-lanonly/ctl ib/files/etc/hotplug.d/net/60-wifi-lanonly \
             ib/files/etc/uci-defaults/88-wifi-lanonly
+          # 交叉编译透明明文 HTTP UA 改写守护进程（MT7621 为 MIPS little-endian softfloat，零外部依赖）
+          mkdir -p ib/files/usr/sbin
+          (cd cmd/campus-uaproxy && CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat \
+            go build -trimpath -ldflags='-s -w' -o "$GITHUB_WORKSPACE/ib/files/usr/sbin/campus-uaproxy" .)
+          chmod 0755 ib/files/usr/sbin/campus-uaproxy \
+            ib/files/usr/libexec/campus-antidetect/ctl \
+            ib/files/etc/init.d/campus-uaproxy \
+            ib/files/etc/init.d/campus-antidetect \
+            ib/files/etc/hotplug.d/iface/60-campus-antidetect \
+            ib/files/etc/uci-defaults/87-campus-antidetect
           # stamp the firmware version into the overlay
-          FWV="${{ github.event.inputs.fw_version || '2.16.2' }}"
+          FWV="${{ github.event.inputs.fw_version || '2.17.0' }}"
           echo "$FWV" > ib/files/etc/campus-fix-version
           sed -i "s|^echo \".*\" > /etc/campus-fix-version|echo \"$FWV\" > /etc/campus-fix-version|"             ib/files/etc/uci-defaults/99-campus-fix-banner
           echo "firmware version: $FWV"
@@ -238,6 +256,13 @@ jobs:
             echo "SYNTAX ERROR in generated wifi-lanonly bridge rules" >&2
             rc=1
           fi
+          # 校园网反检测：额外校验启用了 UA 重定向、严格流数上限、STUN/IGMP 阻断的完整规则集。
+          python3 tests/test_campus_antidetect.py --render-strict /tmp/antidetect-strict.nft
+          { echo "table inet fw4check {"; cat /tmp/antidetect-strict.nft; echo "}"; } > /tmp/check-strict.nft
+          if ! sudo unshare --net nft -c -f /tmp/check-strict.nft; then
+            echo "SYNTAX ERROR in rendered strict campus-antidetect rules" >&2
+            rc=1
+          fi
           exit $rc
 
       - name: Build firmware
@@ -260,6 +285,8 @@ jobs:
           PKGS="$PKGS etherwake"
           # WiFi 仅内网：网桥层给指定 WiFi 网口的流量打标记，需要 nftables 的 bridge 族（约 7KB）
           PKGS="$PKGS kmod-nft-bridge"
+          # 上游加密 DNS（DoH）：复用已装 libcurl4/libnghttp2/ca-bundle，增量约 60KB
+          PKGS="$PKGS https-dns-proxy"
           make image \
             PROFILE="$PROFILE" \
             PACKAGES="$PKGS" \
@@ -272,7 +299,7 @@ jobs:
         run: |
           # campus-fix vX.Y.Z 前缀：下载下来一眼可辨版本（breed 刷机界面
           # 只显示文件名，原名一串 openwrt-24.10.2-ramips-... 容易刷错包）
-          FWV="${{ github.event.inputs.fw_version || '2.16.2' }}"
+          FWV="${{ github.event.inputs.fw_version || '2.17.0' }}"
           cd ib/bin/targets/*/*/
           for f in openwrt-*-xiaomi_redmi-router-ac2100-*.bin \
                    openwrt-*-xiaomi_redmi-router-ac2100.manifest; do
@@ -342,6 +369,24 @@ jobs:
           unsquashfs -lls "$root" usr/libexec/wifi-lanonly/ctl etc/hotplug.d/net/60-wifi-lanonly \
             | awk '$1 ~ /^-/ { print; if ($1 !~ /^-rwx/) bad = 1 } END { exit bad }'
           echo "WiFi 仅内网文件、权限与 kmod-nft-bridge 已在镜像内核对"
+          grep -q "^https-dns-proxy - " ./*.manifest || { echo "manifest 缺少 https-dns-proxy" >&2; exit 1; }
+          for f in etc/config/campus-antidetect etc/nftables.d/10-campus-antidetect.nft \
+                   etc/dnsmasq.d/90-campus-antidetect.conf etc/init.d/campus-uaproxy \
+                   etc/init.d/campus-antidetect etc/hotplug.d/iface/60-campus-antidetect \
+                   etc/uci-defaults/87-campus-antidetect usr/libexec/campus-antidetect/ctl \
+                   usr/share/luci/menu.d/luci-app-campus-antidetect.json \
+                   usr/share/rpcd/acl.d/luci-app-campus-antidetect.json \
+                   usr/share/ucitrack/campus-antidetect.json \
+                   www/luci-static/resources/view/campus-antidetect-v1.js; do
+            unsquashfs -cat "$root" "$f" > "$work/check" || { echo "镜像缺少 $f" >&2; exit 1; }
+            cmp "$work/check" "$GITHUB_WORKSPACE/files/$f" || { echo "镜像内容与仓库不一致：$f" >&2; exit 1; }
+          done
+          unsquashfs -lls "$root" usr/sbin/campus-uaproxy usr/libexec/campus-antidetect/ctl \
+            etc/init.d/campus-uaproxy etc/init.d/campus-antidetect etc/hotplug.d/iface/60-campus-antidetect \
+            | awk '$1 ~ /^-/ { print; if ($1 !~ /^-rwx/) bad = 1 } END { exit bad }'
+          unsquashfs -cat "$root" usr/sbin/campus-uaproxy > "$work/uaproxy"
+          file "$work/uaproxy" | grep -q "ELF 32-bit LSB.*MIPS" || { echo "campus-uaproxy 不是 MIPS little-endian ELF" >&2; exit 1; }
+          echo "校园网防检测中心文件、权限、https-dns-proxy 与 campus-uaproxy 已在镜像内核对"
 
       - name: Package campus portal add-on
         run: python3 tools/package_campus_portal.py
@@ -352,7 +397,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: rm2100-firmware-v${{ github.event.inputs.fw_version || '2.16.2' }}-openwrt-${{ github.event.inputs.openwrt_version || '24.10.2' }}
+          name: rm2100-firmware-v${{ github.event.inputs.fw_version || '2.17.0' }}-openwrt-${{ github.event.inputs.openwrt_version || '24.10.2' }}
           path: |
             ib/bin/targets/*/*/campus-fix-v*-xiaomi_redmi-router-ac2100-squashfs-kernel1.bin
             ib/bin/targets/*/*/campus-fix-v*-xiaomi_redmi-router-ac2100-squashfs-rootfs0.bin

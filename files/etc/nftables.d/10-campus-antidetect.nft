@@ -1,0 +1,90 @@
+# 由 /usr/libexec/campus-antidetect/ctl 生成，请通过 LuCI「网络 → 防检测与诊断」或 UCI 修改
+# 所有规则统一限定在 WAN 出方向（排除 lo 与 br-lan），避免干扰内网互访及污染 IP-ID 步进。
+
+chain campus_tcpts_strip {
+	type filter hook postrouting priority mangle + 8; policy accept;
+	oifname != "lo" oifname != "br-lan" tcp flags & (syn | ack) == syn reset tcp option timestamp counter comment "campus-fix: strip TCP timestamp on SYN (defeat clock-skew)"
+}
+
+chain campus_ttl_postrouting {
+	type filter hook postrouting priority mangle + 10; policy accept;
+	oifname != "lo" oifname != "br-lan" ip ttl set 128 counter comment "campus-fix: normalize IPv4 TTL"
+	oifname != "lo" oifname != "br-lan" ip6 hoplimit set 128 counter comment "campus-fix: normalize IPv6 hoplimit"
+}
+
+chain campus_ipid_postrouting {
+	type filter hook postrouting priority mangle + 12; policy accept;
+	oifname != "lo" oifname != "br-lan" ip frag-off & 0x3fff == 0 ip id set numgen inc mod 65536 counter comment "campus-fix: fragment-safe global incrementing IP-ID"
+}
+
+chain campus_dscp_postrouting {
+	type filter hook postrouting priority mangle + 14; policy accept;
+	oifname != "lo" oifname != "br-lan" ip dscp != 0x00 ip dscp set 0x00 counter comment "campus-fix: normalize IPv4 DSCP to CS0"
+	oifname != "lo" oifname != "br-lan" ip6 dscp != 0x00 ip6 dscp set 0x00 counter comment "campus-fix: normalize IPv6 DSCP to CS0"
+}
+
+chain campus_mss_clamp {
+	type filter hook forward priority mangle; policy accept;
+	oifname != "lo" oifname != "br-lan" tcp flags syn tcp option maxseg size set rt mtu counter comment "campus-fix: clamp MSS to path MTU"
+}
+
+chain campus_ipv6_block {
+	type filter hook forward priority filter - 9; policy accept;
+	iifname "br-lan" oifname != "lo" oifname != "br-lan" meta nfproto ipv6 counter drop comment "campus-fix: block LAN IPv6 WAN egress"
+}
+
+chain campus_synrate {
+	type filter hook forward priority filter - 8; policy accept;
+	iifname "br-lan" oifname != "lo" oifname != "br-lan" tcp flags & (syn | ack) == syn limit rate over 40/second burst 100 packets counter drop comment "campus-fix: aggregate LAN SYN rate cap"
+}
+
+chain campus_leak_block {
+	type filter hook forward priority filter - 6; policy accept;
+	oifname != "lo" oifname != "br-lan" tcp dport 853 counter drop comment "campus-fix: block DoT TCP/853"
+	oifname != "lo" oifname != "br-lan" udp dport 853 counter drop comment "campus-fix: block DoT UDP/853"
+	oifname != "lo" oifname != "br-lan" tcp dport { 137, 139, 445 } counter drop comment "campus-fix: block NetBIOS/SMB egress"
+	oifname != "lo" oifname != "br-lan" udp dport { 137, 138, 139 } counter drop comment "campus-fix: block NetBIOS UDP egress"
+	oifname != "lo" oifname != "br-lan" udp dport { 1900, 3702, 5353, 5355 } counter drop comment "campus-fix: block SSDP/WS-Disc/mDNS/LLMNR egress"
+	oifname != "lo" oifname != "br-lan" icmp type { 13, 14 } counter drop comment "campus-fix: block ICMP timestamp"
+}
+
+chain campus_quic_block {
+	type filter hook forward priority filter - 5; policy accept;
+	iifname "br-lan" oifname != "lo" oifname != "br-lan" udp dport 443 counter reject comment "campus-fix: reject QUIC/HTTP3 for fast TCP fallback"
+}
+
+set campus_doh_ips4 {
+	type ipv4_addr
+	elements = {
+		1.0.0.1, 1.0.0.2, 1.0.0.3,
+		1.1.1.1, 1.1.1.2, 1.1.1.3,
+		1.12.12.12,
+		8.8.4.4, 8.8.8.7, 8.8.8.8,
+		9.9.9.9, 9.9.9.10, 9.9.9.11,
+		77.88.8.1, 77.88.8.8,
+		94.140.14.14, 94.140.15.15,
+		114.114.114.114, 114.114.115.115,
+		119.28.28.28, 119.29.29.29,
+		120.53.53.53,
+		149.112.112.9, 149.112.112.112,
+		180.76.76.76,
+		208.67.220.220, 208.67.222.222,
+		223.5.5.5, 223.6.6.6
+	}
+}
+
+chain campus_doh_block {
+	type filter hook forward priority filter - 4; policy accept;
+	iifname "br-lan" oifname != "lo" oifname != "br-lan" ip daddr @campus_doh_ips4 tcp dport 443 counter reject comment "campus-fix: reject LAN client direct DoH"
+}
+
+chain campus_dns_redirect {
+	type nat hook prerouting priority dstnat + 5; policy accept;
+	iifname "br-lan" udp dport 53 counter redirect to :53 comment "campus-fix: force LAN DNS UDP to router"
+	iifname "br-lan" tcp dport 53 counter redirect to :53 comment "campus-fix: force LAN DNS TCP to router"
+}
+
+chain campus_ntp_redirect {
+	type nat hook prerouting priority dstnat + 6; policy accept;
+	iifname "br-lan" udp dport 123 counter redirect to :123 comment "campus-fix: force LAN NTP to router"
+}

@@ -1,0 +1,17 @@
+{
+	"luci-app-campus-antidetect": {
+		"description": "Manage campus multi-device anti-detection rules, HTTP UA rewriter, upstream DoH, and live diagnostics",
+		"read": {
+			"file": {
+				"/usr/libexec/campus-antidetect/ctl status": [ "exec" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/libexec/campus-antidetect/ctl apply": [ "exec" ],
+				"/usr/libexec/campus-antidetect/ctl profile *": [ "exec" ],
+				"/usr/libexec/campus-antidetect/ctl configure *": [ "exec" ]
+			}
+		}
+	}
+}

@@ -1,42 +1,29 @@
 #!/bin/sh
-# campus-fix v2.3: version stamp (queried via: cat /etc/campus-fix-version)
-echo "2.16.2" > /etc/campus-fix-version
+# campus-fix v2.17: version stamp (queried via: cat /etc/campus-fix-version)
+echo "2.17.0" > /etc/campus-fix-version
 
 # Replace default banner with campus-fix usage notes
 cat > /etc/banner <<EOF
  -----------------------------------------------------
  Redmi RM AC2100 - OpenWrt 24.10 (campus-fix build v$(cat /etc/campus-fix-version))
 
- Anti-detection: ACTIVE (nftables /etc/nftables.d/)
-   TTL/hoplimit  -> 128           (nft list chain inet fw4 campus_ttl_postrouting)
-   IP-ID         -> Windows式全局递增 (nft list chain inet fw4 campus_ipid_postrouting)
-   DSCP/ECN      -> CS0           (nft list chain inet fw4 campus_dscp_postrouting)
-   QUIC UDP/443  -> DROP          (nft list chain inet fw4 campus_quic_block)
-   fw4 guard     -> ruleset dry-run at boot, quarantine on failure (logread -e campus-fw4guard)
-   MSS           -> clamp to PMTU (greylisted return, guarded; nft list chain inet fw4 campus_mss_clamp)
-   SYN rate      -> aggregate LAN cap 40/s burst 100 (nft list chain inet fw4 campus_synrate)
-   DNS           -> forced to system resolver (dnsmasq, no client bypass)
-   DoT 853       -> DROP            (campus_leak_block)
-   NetBIOS/SMB/SSDP/mDNS/LLMNR egress -> DROP (campus_leak_block)
-   ICMP ts(13/14)-> DROP            (campus_leak_block)
-   NTP           -> LAN redirected to router ntpd (campus_ntp_redirect)
-   WAN MAC       -> 默认出厂 MAC；LuCI 页面 网络 > 校园网 MAC：查看/设置/克隆/换新/复原
+ Anti-detection: ACTIVE (LuCI: 网络 > 防检测与诊断)
+   TTL/hoplimit  -> 128 (WAN only, 可在 LuCI 切换 128/64)
+   TCP Timestamp -> SYN 剥离 (防多设备时钟偏移检测)
+   IP-ID         -> 分片安全全局递增 (WAN only)
+   DSCP/MSS/SYN  -> CS0 / PMTU clamp / 聚合 SYN 限速
+   IPv6/QUIC/DoH -> 显式阻断 IPv6 转发、QUIC 快速回退、DoH/私密中继拦截
+   DNS / 上游DoH -> LAN 53 重定向 + https-dns-proxy 上游加密 DNS (校内域直连)
+   明文 HTTP UA  -> campus-uaproxy 透明改写统一为 Windows 桌面 UA (非 HTTP 自动透传)
+   流卸载防护    -> 强制关闭软/硬件 flow_offloading + fw4guard 启动干跑守卫
+   WAN MAC       -> 默认出厂 MAC；LuCI 页面 网络 > 校园网 MAC
    Portal 认证   -> LuCI 网络 > 校园网认证（3.3.3.3，自动登录、检测、下线、定时重连）
-   IPv6          -> LAN RA/DHCPv6 off by default (no hop-limit leak path)
 
- Adjust: vi /etc/nftables.d/10-campus-ttl-fix.nft  (TTL 64 <-> 128)
-         service firewall restart
+ Adjust: LuCI -> 网络 -> 防检测与诊断 (或 /usr/libexec/campus-antidetect/ctl)
 
  WAN setup: LuCI -> Network -> Interfaces -> wan
    DHCP auth portal: keep dhcp
    PPPoE dorm line:  switch proto to pppoe
-
- Detection notes:
-   TTL        fixed (campus_ttl_postrouting)
-   IP-MAC     NAT presents single router MAC (inherent)
-   client#    only the router authenticates (inherent)
-   UA/finger  TCP TLS now enforced (QUIC blocked); per-client browser
-              extension still recommended for full UA consistency
  -----------------------------------------------------
 EOF
 

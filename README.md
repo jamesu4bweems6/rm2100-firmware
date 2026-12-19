@@ -3,7 +3,9 @@
 红米 RM AC2100（MediaTek MT7621A，128MB RAM / 16MB flash）专用 OpenWrt 固件，
 内置**校园网多设备检测规避**套件，通过 GitHub Actions 云端构建，本机无需 Linux 环境。
 
-**当前固件版本：v2.16.2**（刷入后 `cat /etc/campus-fix-version` 查询；LuCI 页脚也显示 `campus-fix vX.Y.Z`）
+**当前固件版本：v2.17.0**（刷入后 `cat /etc/campus-fix-version` 查询；LuCI 页脚也显示 `campus-fix vX.Y.Z`）
+
+**防检测与诊断中心**：LuCI「网络 → 防检测与诊断」统一开关各层多设备反检测规则（TTL/IP-ID/TCP Timestamp 剥离/IPv6 显式阻断/DoH 拦截/上游加密 DNS/明文 HTTP User-Agent 透明改写/流卸载检查），支持一键切换兼容/平衡/严格档位、查看实时规则命中与原始多系统 UA 统计，便于在未知检测机制下逐层排查。详见 [防检测中心说明](docs/campus-antidetect.md)。
 
 **内网文件互传「邻传」**：连在这台路由器上的手机、电脑用浏览器打开 `http://路由器LAN地址:8080/`（默认 [192.168.1.1:8080](http://192.168.1.1:8080/)）就能互相看到，直接发文件和文字，不用装应用、不用登录后台、不经过外网。详见下方「内网文件互传」一节和 [使用、安装与验证说明](docs/lan-transfer.md)。
 
@@ -15,27 +17,35 @@
 
 | 检测手段 | 对策 | 位置 / 操作 |
 |---|---|---|
-| TTL 检测 | WAN 出方向 IPv4 TTL / IPv6 hoplimit 强制 128（Windows 指纹；可改 64） | `10-campus-ttl-fix.nft` `campus_ttl_postrouting` |
-| IP-ID 熵检测 | Windows 式全局递增 IP-ID（`numgen inc mod 65536`）：v2.10 起替换旧的 flow-hash——per-(src,dst) 恒定 ID 本身就是被动指纹（真实主机不会永远重复，中间盒才会），与 TTL=128 Windows 人设矛盾 | 同文件 `campus_ipid_postrouting` |
-| DSCP/QoS 相关性 | 出方向 DSCP 归一 CS0（ECN 保留） | 同文件 `campus_dscp_postrouting` |
-| QUIC/HTTP3 逃逸 | 转发层 DROP UDP/443，强制 TCP TLS | 同文件 `campus_quic_block` |
-| DNS 旁路 | LAN 全部 53 端口重定向到 dnsmasq（含硬编码 8.8.8.8 的设备） | `15-campus-dns-fix.nft` |
-| DoT 逃逸 | TCP/UDP 853 DROP | `20-campus-egress-hygiene.nft` |
-| 网络发现泄漏 | NetBIOS/SMB/SSDP/WS-Disc/mDNS/LLMNR 出方向 DROP | 同上 `campus_leak_block` |
-| ICMP 时间戳 | type 13/14 DROP（防 OS + 开机时长泄漏） | 同上 |
+| TTL 检测 | WAN 出方向（排除 lo/br-lan）IPv4 TTL / IPv6 hoplimit 强制 128（LuCI 可一键切 64 或关闭） | `10-campus-antidetect.nft` `campus_ttl_postrouting` |
+| TCP 时钟偏移 | WAN 出向 SYN 剥离 TCP Timestamp 选项（与 Windows 10/11 默认关闭时间戳一致，对抗多设备时钟偏移检测） | 同文件 `campus_tcpts_strip` |
+| IP-ID 熵 / 分片 | WAN 出向且仅对未分片包（`ip frag-off & 0x3fff == 0`）全局递增（可选 RFC 6864 DF=1 原子置零），不破坏分片重组且不被 LAN 回包污染步进 | 同文件 `campus_ipid_postrouting` |
+| DSCP/QoS 相关性 | WAN 出方向 DSCP 归一 CS0（ECN 保留） | 同文件 `campus_dscp_postrouting` |
+| 流卸载旁路 | 强制关闭软件/硬件 `flow_offloading` 与 `flow_offloading_hw`，并在 LuCI 自检告警 | `87-campus-antidetect` / `ctl` |
+| QUIC/HTTP3 逃逸 | 转发层 REJECT `br-lan → WAN` UDP/443，强制浏览器毫秒级回退 TCP TLS | `10-campus-antidetect.nft` `campus_quic_block` |
+| DNS 旁路与 DoH | LAN 53 重定向到 dnsmasq；拦截公共 DoH 域名与解析器 443 IP，下发 Firefox/iCloud/DDR 禁用金丝雀 | `campus_dns_redirect` / `campus_doh_block` / `90-campus-antidetect.conf` |
+| 上游明文 DNS 多系统特征 | 内置 `https-dns-proxy`（默认阿里 DNS + 腾讯 DNSPod 双上游 DoH）加密路由器出站 DNS；校内例外域名（`edu.cn` 等）自动直连 WAN DHCP DNS，代理异常时安全回退普通 DNS | `campus-antidetect/ctl` / `60-campus-antidetect` |
+| 明文 HTTP UA 混杂 | 零依赖 Go 透明代理 `campus-uaproxy` 改写外网明文 HTTP（默认 80/8080）`User-Agent` 并剥离 `Sec-CH-UA*`/`X-Requested-With`；非 HTTP 自动零修改透传；自动绕过内网与认证 IP；尊重「WiFi 仅内网」 | `cmd/campus-uaproxy` / `campus_uaproxy_redirect` |
+| DoT 与网络发现泄漏 | DoT(853)、NetBIOS/SMB/SSDP/WS-Disc/mDNS/LLMNR、ICMP 时间戳 13/14 出方向 DROP（严格档含 IGMP/STUN） | `10-campus-antidetect.nft` `campus_leak_block` |
 | NTP 指纹 | LAN 123 端口重定向到路由器自身 ntpd | 同上 `campus_ntp_redirect` |
 | DHCP 指纹 | WAN 伪装 `DESKTOP-CAMPUS`；LAN vendor-class 统一 | `98-campus-dhcp-fingerprint` |
 | WAN MAC | 默认出厂 MAC（不随机化）；LuCI 页面可查/改/克隆/轮换/复原（存 uci） | `95-campus-mac-luci` |
-| IPv6 泄漏 | LAN 默认关 RA/DHCPv6 | `99-campus-fix-banner` |
-| MSS 指纹混合 | WAN 出向 SYN 的 TCP MSS 统一 clamp 到路径 MTU（灰度回归，fw4guard 兜底） | `25-campus-mss.nft` `campus_mss_clamp` |
-| 聚合 SYN 速率 | LAN 全桥聚合新建连接速率上限 40/s（burst 100）：多设备突发叠加是「代理行为」判定的主要速率信号；stateless limit（非 meter/ct-count，避 v2.7.0 内核兼容雷） | `30-campus-synrate.nft` `campus_synrate` |
+| IPv6 泄漏 | 关闭 LAN RA/DHCPv6 并在转发链显式 DROP `br-lan → WAN` IPv6 流量 | `campus_ipv6_block` / `ctl` |
+| MSS 指纹混合 | WAN 出向 SYN 的 TCP MSS 统一 clamp 到路径 MTU | `campus_mss_clamp` |
+| 聚合 SYN 速率 / 流数上限 | LAN 聚合新建连接速率上限 40/s（burst 100，可调）；严格档支持每主机并发连接数上限（300，内核不支持时自动降级） | `campus_synrate` / `campus_flowcap` |
 | 随机 MAC 追踪 | AC 有 randomMacTrace/macChange 字段+macAuth 长效 cookie，专项追踪本地管理地址（LAA）与 MAC 变更史。v2.10 起 rotate 生成真实厂商 OUI 全球单播 MAC（Intel/Realtek/Dell/VMware 池），LuCI 页面红字警告「被封后勿换 MAC 重试」 | `95-campus-mac-luci` |
 | 校园网等待期 | 服务器限制重试时暂停自动和手动请求，保存截止时间 | `campus-portal/worker.uc` |
 | DNS 并发查询 | dnsmasq 并发查询上限 500，负缓存 10 秒 | `98-campus-dhcp-fingerprint` |
-| 栈指纹 | tcp_timestamps/window_scaling 保持开启、rp_filter 开 | `97-campus-wan-hygiene` |
+| 栈配置 | 路由器自身 tcp_timestamps/window_scaling 保持开启、rp_filter=2 | `97-campus-wan-hygiene` |
 | IP-MAC 绑定 / 客户端数 | NAT 天然只暴露路由器单 MAC + 单认证会话 | 无需配置 |
-| UA/系统指纹 | 路由器层无法改写 HTTPS 内 UA；QUIC 已封后用终端浏览器扩展做 UA 一致化 | 终端侧 |
+| HTTPS UA / TLS 指纹 | 路由器层已覆盖明文 HTTP UA；HTTPS 内部 UA 与 TLS ClientHello（JA3/JA4）无法仅靠本地改包隐藏，配置已预留外部隧道扩展位 | 见 `docs/anti-detection-reference.md` |
 | Portal 认证 | 从 3.3.3.3 检测会话，支持自动登录、手动下线及按星期和时间段重连 | LuCI「校园网认证」页面 |
+
+### 防检测参考与后续改进
+
+新增参考：[dc17c1a/campus-device-bypass](https://github.com/dc17c1a/campus-device-bypass)。该项目以 `wxdet-gate` 首包判流，配合下游代理、加密隧道和 UA3F，补充私有协议与应用层特征的处理思路。
+
+当前固件尚未集成 gate、UA3F 或隧道出口。已覆盖项、差异、接入条件及验证顺序见 [防检测参考对照](docs/anti-detection-reference.md)。本文新增参考与评估说明，运行时规则保持现状；参考方案的效果尚未在本校和 RM2100 真机上验证。
 
 ### 可选开关（默认关，按需开）
 
@@ -120,9 +130,10 @@
 
 ### 刻意不做的（及理由）
 
-- **不封 DoH**：走 443/TCP 与正常流量无法区分，误伤太大；QUIC 已封，
-  DoH-over-HTTP/3 天然不可用
-- **IP-ID 不用固定值**：破坏分片重组且本身是异常特征，用 flow-hash
+- **不全封 TCP/443 来阻断 DoH**：目前未集成 DoH 域名/IP 名单，53 重定向不覆盖 DoH；
+  QUIC 规则只覆盖经过转发链的 UDP/443。名单和 SNI 识别可作为可选改进，但需评估误伤与覆盖范围
+- **IP-ID 保留当前递增策略**：v2.10 起已不再用 flow-hash；固定值对原子包未必异常，
+  不能直接推广到可分片包。参考方案的置零条件与本项目的分片改写边界见 [对照说明](docs/anti-detection-reference.md)
 - **不做 LAN 侧 MAC 随机化**：NAT 已隐藏 LAN MAC，多此一举
 
 ## 使用方法
@@ -197,7 +208,7 @@ uci -q get network.wan.macaddr     # 自定义 WAN MAC（若通过 LuCI 设置�
 
 | 症状 | 处理 |
 |---|---|
-| TTL 改过仍被踢 | v2.10 已覆盖 TTL/IP-ID/DSCP/QUIC/DNS/DHCP/MAC/MSS/聚合SYN速率/探测签名/封禁持久化静默/**认证客户端签名（浏览器会话形态）**/随机MAC追踪；再被踢说明检测在 TLS 指纹（JA3/JA4）层，需终端侧配合（浏览器扩展统一 UA） |
+| TTL 改过仍被踢 | 不能仅凭被踢就断定是 JA3/JA4。先确认规则生效、卸载状态与封禁日志，再排查 TCP/TLS 指纹、私有协议、UDP 会话及行为统计；浏览器扩展改 UA 不会统一 TLS ClientHello，也不覆盖其他 App。见 [防检测参考对照](docs/anti-detection-reference.md) |
 | 日志刷 "Maximum number of concurrent DNS queries reached" | 上游 DNS 瘫痪时 LAN 客户端重试堆积。v2.7.2 已调 dnsforwardmax=500 + 负缓存 10s 缓解；若仍频繁出现，检查上游 DNS 是否长期不可用（换 223.5.5.5 等公共 DNS 做转发）
 | 校园网认证未启动或检测失败 | 查看 `ubus call campus.portal status`，确认服务运行、WAN 接入校园网，点击「仅检测」。详见[认证状态说明](docs/campus-portal.md)。 |
 | 服务器限制重试 | 等待页面显示的截止时间，期间手动和自动认证均暂停。 |
@@ -305,6 +316,7 @@ files/
 | v2.16.0 | 重写校园网认证。手动与自动登录共用一个后台，支持 3.3.3.3 的 HTTP 与页面跳转、在线账号核对、按计划重连和单独安装。 |
 | v2.16.1 | 增加校园网夜间暂停规则，按次日判断周末和节假日，支持校历补充日期和自定义恢复时间。 |
 | v2.16.2 | 修复默认请求被分配到手机门户的问题。登录前检查电脑模板，保留已有会话的下线功能。 |
+| v2.17.0 | 反检测体系全面升级（纯路由器全套反检测 + 未知检测排查）：①将 5 个静态 nft 规则文件合并为可配置控制引擎 `campus-antidetect`（`/etc/config/campus-antidetect` + `/usr/libexec/campus-antidetect/ctl`），修复旧规则未排除 `br-lan` 导致的 IP-ID 跳变与内网干扰，修复 IP-ID 改写未跳过分片包的问题；②新增 WAN 出向 SYN 的 TCP Timestamp 选项剥离（对抗多设备时钟偏移检测）、显式 LAN→WAN IPv6 转发阻断、强制关闭 `flow_offloading` / `flow_offloading_hw`、QUIC `reject` 毫秒级回退、公共 DoH 域名/443 IP 拦截及 Firefox/iCloud/DDR 金丝雀；③集成路由器上游加密 DNS（`https-dns-proxy`，默认阿里 DNS + 腾讯 DNSPod，校内例外域名如 `edu.cn` 随 WAN DHCP 自动直连，代理未就绪时自动回退普通 DNS 防断网）；④新增零外部依赖 Go 透明明文 HTTP User-Agent 改写守护进程 `campus-uaproxy`（交叉编译 `linux/mipsle`，支持 Keep-Alive/chunked、非 HTTP 自动零修改透传、绕过内网与认证 IP、尊重「WiFi 仅内网」、实时统计原始多系统 UA 分布，服务未运行时绝不写入 80 重定向）；⑤新增 LuCI「网络 → 防检测与诊断」页面（兼容/平衡/严格三档一键切换、分层开关、实时规则命中计数与漏网自检），所有规则写入前自动 `nft -c` 校验并在内核不支持可选特性时安全降级。Go 单测、控制脚本单测、`mipsle` 交叉编译与 CI 规则校验已覆盖，尚待 RM2100 真机与实际校园网验证。 |
 
 ## 源码回归验证
 

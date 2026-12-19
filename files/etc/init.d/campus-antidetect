@@ -1,0 +1,10 @@
+#!/bin/sh /etc/rc.common
+# 开机同步校园网反检测运行时状态（在 firewall S19 与 campus-uaproxy S50 之后执行）
+# 负责激活 campus_uaproxy_redirect（此时代理已监听）以及同步 https-dns-proxy / dnsmasq。
+
+START=55
+
+start() {
+	[ -x /usr/libexec/campus-antidetect/ctl ] || return 0
+	/usr/libexec/campus-antidetect/ctl apply >/dev/null 2>&1
+}

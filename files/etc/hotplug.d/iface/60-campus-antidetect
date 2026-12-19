@@ -1,0 +1,11 @@
+#!/bin/sh
+# WAN 口重新获取到 DHCP DNS 时，刷新上游 DoH 下的校园网直连例外域名解析服务器
+
+[ "$ACTION" = "ifup" ] || exit 0
+case "$INTERFACE" in
+	wan|wan6) ;;
+	*) exit 0 ;;
+esac
+
+[ -x /usr/libexec/campus-antidetect/ctl ] && /usr/libexec/campus-antidetect/ctl refresh-dns-bypass >/dev/null 2>&1
+exit 0

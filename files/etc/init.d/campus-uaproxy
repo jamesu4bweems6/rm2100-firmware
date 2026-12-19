@@ -1,0 +1,54 @@
+#!/bin/sh /etc/rc.common
+# 透明明文 HTTP User-Agent 改写守护进程（campus-uaproxy）
+# 配合 /etc/nftables.d/10-campus-antidetect.nft 中的 campus_uaproxy_redirect 链工作。
+# 停止服务时自动移除重定向规则，避免 80 端口断流。
+
+START=50
+STOP=50
+USE_PROCD=1
+
+PROG=/usr/sbin/campus-uaproxy
+CTL=/usr/libexec/campus-antidetect/ctl
+
+start_service() {
+	[ -x "$PROG" ] || return 0
+	local enabled ua_rewrite preset custom strip_ch listen_port target_ua
+	enabled=$(uci -q get campus-antidetect.main.enabled 2>/dev/null)
+	ua_rewrite=$(uci -q get campus-antidetect.main.ua_rewrite 2>/dev/null)
+	[ "${enabled:-1}" = "1" ] && [ "${ua_rewrite:-1}" = "1" ] || return 0
+
+	preset=$(uci -q get campus-antidetect.main.ua_preset 2>/dev/null)
+	[ -n "$preset" ] || preset=windows
+	strip_ch=$(uci -q get campus-antidetect.main.ua_strip_ch 2>/dev/null)
+	[ -n "$strip_ch" ] || strip_ch=1
+	listen_port=$(uci -q get campus-antidetect.main.ua_listen_port 2>/dev/null)
+	case "$listen_port" in
+		''|*[!0-9]*) listen_port=10880 ;;
+	esac
+	[ "$listen_port" -ge 1024 ] && [ "$listen_port" -le 65535 ] || listen_port=10880
+
+	target_ua=$("$CTL" resolve-ua 2>/dev/null)
+	[ -n "$target_ua" ] || target_ua='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+
+	procd_open_instance
+	procd_set_param env GOMEMLIMIT=16MiB GOGC=50
+	procd_set_param command "$PROG" \
+		-listen "0.0.0.0:$listen_port" \
+		-ua "$target_ua" \
+		-stats /tmp/campus-uaproxy.json \
+		-max-conns 512
+	[ "$preset" = "fff" ] && procd_append_param command -fff
+	[ "$strip_ch" = "0" ] && procd_append_param command -strip-ch=false
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 0
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_stopped() {
+	[ -x "$CTL" ] && "$CTL" apply-nft --no-ua >/dev/null 2>&1
+}
+
+service_triggers() {
+	procd_add_reload_trigger "campus-antidetect"
+}

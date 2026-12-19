@@ -1,0 +1,1243 @@
+#!/bin/sh
+# 校园网多设备反检测统一控制引擎（campus-antidetect）
+#
+# 职责：
+#   - 根据 /etc/config/campus-antidetect 动态渲染 /etc/nftables.d/10-campus-antidetect.nft
+#     和 /etc/dnsmasq.d/90-campus-antidetect.conf
+#   - 写入前均做 nft -c / dnsmasq --test 校验，失败自动回退敏感特性，绝不拖垮防火墙或 DNS
+#   - 联动管理 campus-uaproxy（透明明文 HTTP User-Agent 改写）与 https-dns-proxy（上游 DoH）
+#   - 输出实时状态、规则命中计数、漏网自检与在线终端概览 JSON（供 LuCI 页面使用）
+#
+# 用法：
+#   ctl status                           输出完整 JSON 状态与自检结果
+#   ctl render-nft [--force-ua|--no-ua]  向标准输出渲染 nftables drop-in
+#   ctl render-dnsmasq [--force-doh]     向标准输出渲染 dnsmasq 规则片段
+#   ctl apply [--boot]                   应用全部配置（卸载/IPv6/UA代理/DoH/DNS/nft）
+#   ctl apply-nft [--boot|--no-ua]       仅重新渲染并校验应用 nftables 规则
+#   ctl apply-dns                        仅同步 https-dns-proxy 与 dnsmasq
+#   ctl refresh-dns-bypass               WAN ifup 时刷新校园例外域名的上游 DNS
+#   ctl profile <compatible|balanced|strict>
+#   ctl configure <key=val> [...]        批量校验并保存 UCI 选项，然后执行 apply
+
+NFT_FILE=${CAMPUS_AD_NFT:-/etc/nftables.d/10-campus-antidetect.nft}
+DNSMASQ_DIR=${CAMPUS_AD_DNSMASQ_DIR:-/etc/dnsmasq.d}
+DNSMASQ_CONF=${CAMPUS_AD_DNSMASQ_CONF:-$DNSMASQ_DIR/90-campus-antidetect.conf}
+RESOLV_AUTO=${CAMPUS_AD_RESOLV_AUTO:-/tmp/resolv.conf.d/resolv.conf.auto}
+UAPROXY_BIN=${CAMPUS_AD_UAPROXY_BIN:-/usr/sbin/campus-uaproxy}
+UAPROXY_INIT=${CAMPUS_AD_UAPROXY_INIT:-/etc/init.d/campus-uaproxy}
+UAPROXY_STATS=${CAMPUS_AD_UAPROXY_STATS:-/tmp/campus-uaproxy.json}
+DOH_INIT=${CAMPUS_AD_DOH_INIT:-/etc/init.d/https-dns-proxy}
+DNSMASQ_INIT=${CAMPUS_AD_DNSMASQ_INIT:-/etc/init.d/dnsmasq}
+WAIT_LOOPS=${CAMPUS_AD_WAIT_LOOPS:-10}
+LEASES_FILE=${CAMPUS_AD_LEASES:-/tmp/dhcp.leases}
+PORTAL_STATUS=${CAMPUS_AD_PORTAL_STATUS:-/tmp/campus-portal/status}
+WARN_FILE=${CAMPUS_AD_WARN:-/tmp/campus-antidetect.warn}
+QUARANTINE_DIR=${CAMPUS_AD_QUARANTINE:-/etc/nftables.d.disabled}
+LOCK_FILE=${CAMPUS_AD_LOCK:-/var/lock/campus-antidetect.lock}
+
+DEFAULT_UA_WINDOWS='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+DEFAULT_UA_MACOS='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+
+log() {
+	logger -t campus-antidetect "$*" 2>/dev/null
+}
+
+warn_clear() {
+	rm -f "$WARN_FILE" 2>/dev/null
+}
+
+warn_add() {
+	log "WARN: $*"
+	mkdir -p "$(dirname "$WARN_FILE")" 2>/dev/null
+	printf '%s\n' "$*" >> "$WARN_FILE"
+}
+
+uci_get() {
+	v=$(uci -q get "campus-antidetect.main.$1" 2>/dev/null)
+	if [ -n "$v" ]; then
+		printf '%s' "$v"
+	else
+		printf '%s' "$2"
+	fi
+}
+
+is_uint() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+in_range() {
+	is_uint "$1" && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
+}
+
+sanitize_ports() {
+	out=''
+	for tok in $(printf '%s' "$1" | tr ',;' '  '); do
+		if in_range "$tok" 1 65535; then
+			case " $out " in
+				*" $tok "*) ;;
+				*) out="${out:+$out }$tok" ;;
+			esac
+		fi
+	done
+	printf '%s' "$out"
+}
+
+sanitize_domains() {
+	out=''
+	for tok in $(printf '%s' "$1" | tr ',;' '  ' | tr 'A-Z' 'a-z'); do
+		tok=${tok#.}
+		tok=${tok%.}
+		[ -n "$tok" ] || continue
+		case "$tok" in
+			*[!a-z0-9.-]*|*..*|-*|*-) continue ;;
+		esac
+		case " $out " in
+			*" $tok "*) ;;
+			*) out="${out:+$out }$tok" ;;
+		esac
+	done
+	printf '%s' "$out"
+}
+
+sanitize_ua() {
+	printf '%s' "$1" | tr -cd ' -~' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | cut -c1-512
+}
+
+resolve_target_ua() {
+	preset=$1
+	custom=$2
+	case "$preset" in
+		macos) printf '%s' "$DEFAULT_UA_MACOS" ;;
+		custom)
+			clean=$(sanitize_ua "$custom")
+			[ -n "$clean" ] && printf '%s' "$clean" || printf '%s' "$DEFAULT_UA_WINDOWS"
+			;;
+		*) printf '%s' "$DEFAULT_UA_WINDOWS" ;;
+	esac
+}
+
+load_cfg() {
+	ENABLED=1
+	PROFILE=balanced
+	TTL_MODE=128
+	IPID_MODE=inc
+	DSCP_NORM=1
+	MSS_CLAMP=1
+	TCPTS_STRIP=1
+	DISABLE_OFFLOAD=1
+	IPV6_BLOCK=1
+	QUIC_BLOCK=1
+	LEAK_BLOCK=1
+	NTP_REDIRECT=1
+	SYNRATE_EN=1
+	SYNRATE_LIMIT=40
+	SYNRATE_BURST=100
+	FLOWCAP_EN=0
+	FLOWCAP_LIMIT=300
+	STUN_BLOCK=0
+	IGMP_BLOCK=0
+	DNS_REDIRECT=1
+	DOH_BLOCK=1
+	UPSTREAM_DOH=1
+	UPSTREAM_DOH_PROVIDER=cn
+	DOH_BYPASS_DOMAINS='edu.cn'
+	UA_REWRITE=1
+	UA_PORTS='80 8080'
+	UA_PRESET=windows
+	UA_CUSTOM=''
+	UA_STRIP_CH=1
+	UA_LISTEN_PORT=10880
+	EXT_GATE_ENABLED=0
+	EXT_SOCKS_UPSTREAM=''
+
+	# 单次 uci show 读取全部配置项，避免 30+ 次子进程派生开销
+	show_out=$(uci -q show campus-antidetect.main 2>/dev/null)
+	if [ -n "$show_out" ]; then
+		while IFS= read -r line; do
+			case "$line" in
+				campus-antidetect.main.*=*)
+					k=${line#campus-antidetect.main.}
+					k=${k%%=*}
+					v=${line#*=}
+					case "$v" in
+						"'"*"'")
+							v=${v#\'}
+							v=${v%\'}
+							;;
+					esac
+					case "$k" in
+						enabled) [ -n "$v" ] && ENABLED=$v ;;
+						profile) [ -n "$v" ] && PROFILE=$v ;;
+						ttl_mode) [ -n "$v" ] && TTL_MODE=$v ;;
+						ipid_mode) [ -n "$v" ] && IPID_MODE=$v ;;
+						dscp_normalize) [ -n "$v" ] && DSCP_NORM=$v ;;
+						mss_clamp) [ -n "$v" ] && MSS_CLAMP=$v ;;
+						tcpts_strip) [ -n "$v" ] && TCPTS_STRIP=$v ;;
+						disable_offload) [ -n "$v" ] && DISABLE_OFFLOAD=$v ;;
+						ipv6_block) [ -n "$v" ] && IPV6_BLOCK=$v ;;
+						quic_block) [ -n "$v" ] && QUIC_BLOCK=$v ;;
+						leak_block) [ -n "$v" ] && LEAK_BLOCK=$v ;;
+						ntp_redirect) [ -n "$v" ] && NTP_REDIRECT=$v ;;
+						synrate_enable) [ -n "$v" ] && SYNRATE_EN=$v ;;
+						synrate_limit) [ -n "$v" ] && SYNRATE_LIMIT=$v ;;
+						synrate_burst) [ -n "$v" ] && SYNRATE_BURST=$v ;;
+						flowcap_enable) [ -n "$v" ] && FLOWCAP_EN=$v ;;
+						flowcap_limit) [ -n "$v" ] && FLOWCAP_LIMIT=$v ;;
+						stun_block) [ -n "$v" ] && STUN_BLOCK=$v ;;
+						igmp_block) [ -n "$v" ] && IGMP_BLOCK=$v ;;
+						dns_redirect) [ -n "$v" ] && DNS_REDIRECT=$v ;;
+						doh_block) [ -n "$v" ] && DOH_BLOCK=$v ;;
+						upstream_doh) [ -n "$v" ] && UPSTREAM_DOH=$v ;;
+						upstream_doh_provider) [ -n "$v" ] && UPSTREAM_DOH_PROVIDER=$v ;;
+						doh_bypass_domains) DOH_BYPASS_DOMAINS=$v ;;
+						ua_rewrite) [ -n "$v" ] && UA_REWRITE=$v ;;
+						ua_ports) [ -n "$v" ] && UA_PORTS=$v ;;
+						ua_preset) [ -n "$v" ] && UA_PRESET=$v ;;
+						ua_custom) UA_CUSTOM=$v ;;
+						ua_strip_ch) [ -n "$v" ] && UA_STRIP_CH=$v ;;
+						ua_listen_port) [ -n "$v" ] && UA_LISTEN_PORT=$v ;;
+						ext_gate_enabled) [ -n "$v" ] && EXT_GATE_ENABLED=$v ;;
+						ext_socks_upstream) EXT_SOCKS_UPSTREAM=$v ;;
+					esac
+					;;
+			esac
+		done <<EOF
+$show_out
+EOF
+	fi
+
+	DOH_BYPASS_DOMAINS=$(sanitize_domains "$DOH_BYPASS_DOMAINS")
+	UA_PORTS=$(sanitize_ports "$UA_PORTS")
+	[ -n "$UA_PORTS" ] || UA_PORTS='80 8080'
+	UA_CUSTOM=$(sanitize_ua "$UA_CUSTOM")
+	in_range "$UA_LISTEN_PORT" 1024 65535 || UA_LISTEN_PORT=10880
+	in_range "$SYNRATE_LIMIT" 5 1000 || SYNRATE_LIMIT=40
+	in_range "$SYNRATE_BURST" 10 2000 || SYNRATE_BURST=100
+	in_range "$FLOWCAP_LIMIT" 20 5000 || FLOWCAP_LIMIT=300
+}
+
+uaproxy_running() {
+	if [ -x "$UAPROXY_INIT" ] && "$UAPROXY_INIT" running >/dev/null 2>&1; then
+		return 0
+	fi
+	if command -v pidof >/dev/null 2>&1 && pidof campus-uaproxy >/dev/null 2>&1; then
+		return 0
+	fi
+	return 1
+}
+
+doh_running() {
+	if [ -x "$DOH_INIT" ] && "$DOH_INIT" running >/dev/null 2>&1; then
+		return 0
+	fi
+	if command -v pidof >/dev/null 2>&1 && pidof https-dns-proxy >/dev/null 2>&1; then
+		return 0
+	fi
+	return 1
+}
+
+wan_dns_servers() {
+	[ -f "$RESOLV_AUTO" ] || return 0
+	awk '$1 == "nameserver" && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $2 != "127.0.0.1" { if (!seen[$2]++) print $2 }' "$RESOLV_AUTO" | head -n 4
+}
+
+# 渲染 inet fw4 drop-in 规则集（不含外层 table inet fw4 {} 包装）
+render_nft() {
+	mode_ua=${1:-auto}
+	skip_tcpts=${2:-0}
+	skip_flowcap=${3:-0}
+	load_cfg
+
+	cat <<'HDR'
+# 由 /usr/libexec/campus-antidetect/ctl 生成，请通过 LuCI「网络 → 防检测与诊断」或 UCI 修改
+# 所有规则统一限定在 WAN 出方向（排除 lo 与 br-lan），避免干扰内网互访及污染 IP-ID 步进。
+HDR
+	if [ "$ENABLED" != "1" ]; then
+		echo '# campus-antidetect 已关闭'
+		return 0
+	fi
+
+	# --- 1. L3/L4 postrouting: TCP Timestamp 剥离 / TTL / IP-ID / DSCP ---
+	if [ "$TCPTS_STRIP" = "1" ] && [ "$skip_tcpts" != "1" ]; then
+		cat <<'EOF'
+
+chain campus_tcpts_strip {
+	type filter hook postrouting priority mangle + 8; policy accept;
+	oifname != "lo" oifname != "br-lan" tcp flags & (syn | ack) == syn reset tcp option timestamp counter comment "campus-fix: strip TCP timestamp on SYN (defeat clock-skew)"
+}
+EOF
+	fi
+
+	case "$TTL_MODE" in
+		64|128)
+			cat <<EOF
+
+chain campus_ttl_postrouting {
+	type filter hook postrouting priority mangle + 10; policy accept;
+	oifname != "lo" oifname != "br-lan" ip ttl set $TTL_MODE counter comment "campus-fix: normalize IPv4 TTL"
+	oifname != "lo" oifname != "br-lan" ip6 hoplimit set $TTL_MODE counter comment "campus-fix: normalize IPv6 hoplimit"
+}
+EOF
+			;;
+	esac
+
+	case "$IPID_MODE" in
+		inc)
+			cat <<'EOF'
+
+chain campus_ipid_postrouting {
+	type filter hook postrouting priority mangle + 12; policy accept;
+	oifname != "lo" oifname != "br-lan" ip frag-off & 0x3fff == 0 ip id set numgen inc mod 65536 counter comment "campus-fix: fragment-safe global incrementing IP-ID"
+}
+EOF
+			;;
+		zero)
+			cat <<'EOF'
+
+chain campus_ipid_postrouting {
+	type filter hook postrouting priority mangle + 12; policy accept;
+	oifname != "lo" oifname != "br-lan" ip frag-off & 0x7fff == 0x4000 ip id set 0 counter comment "campus-fix: RFC6864 atomic DF=1 zero IP-ID"
+}
+EOF
+			;;
+	esac
+
+	if [ "$DSCP_NORM" = "1" ]; then
+		cat <<'EOF'
+
+chain campus_dscp_postrouting {
+	type filter hook postrouting priority mangle + 14; policy accept;
+	oifname != "lo" oifname != "br-lan" ip dscp != 0x00 ip dscp set 0x00 counter comment "campus-fix: normalize IPv4 DSCP to CS0"
+	oifname != "lo" oifname != "br-lan" ip6 dscp != 0x00 ip6 dscp set 0x00 counter comment "campus-fix: normalize IPv6 DSCP to CS0"
+}
+EOF
+	fi
+
+	# --- 2. Forward mangle: TCP MSS 统一 ---
+	if [ "$MSS_CLAMP" = "1" ]; then
+		cat <<'EOF'
+
+chain campus_mss_clamp {
+	type filter hook forward priority mangle; policy accept;
+	oifname != "lo" oifname != "br-lan" tcp flags syn tcp option maxseg size set rt mtu counter comment "campus-fix: clamp MSS to path MTU"
+}
+EOF
+	fi
+
+	# --- 3. Forward filter: IPv6 阻断 / SYN 限速 / 流数上限 / 协议卫生 / QUIC / DoH / STUN ---
+	if [ "$IPV6_BLOCK" = "1" ]; then
+		cat <<'EOF'
+
+chain campus_ipv6_block {
+	type filter hook forward priority filter - 9; policy accept;
+	iifname "br-lan" oifname != "lo" oifname != "br-lan" meta nfproto ipv6 counter drop comment "campus-fix: block LAN IPv6 WAN egress"
+}
+EOF
+	fi
+
+	if [ "$SYNRATE_EN" = "1" ]; then
+		cat <<EOF
+
+chain campus_synrate {
+	type filter hook forward priority filter - 8; policy accept;
+	iifname "br-lan" oifname != "lo" oifname != "br-lan" tcp flags & (syn | ack) == syn limit rate over $SYNRATE_LIMIT/second burst $SYNRATE_BURST packets counter drop comment "campus-fix: aggregate LAN SYN rate cap"
+}
+EOF
+	fi
+
+	if [ "$FLOWCAP_EN" = "1" ] && [ "$skip_flowcap" != "1" ]; then
+		cat <<EOF
+
+set campus_flowtab4 {
+	type ipv4_addr
+	flags dynamic
+}
+
+chain campus_flowcap {
+	type filter hook forward priority filter - 7; policy accept;
+	iifname "br-lan" oifname != "lo" oifname != "br-lan" update @campus_flowtab4 { ip saddr ct count over $FLOWCAP_LIMIT } counter drop comment "campus-fix: per-host concurrent flow cap"
+}
+EOF
+	fi
+
+	if [ "$LEAK_BLOCK" = "1" ]; then
+		cat <<'EOF'
+
+chain campus_leak_block {
+	type filter hook forward priority filter - 6; policy accept;
+	oifname != "lo" oifname != "br-lan" tcp dport 853 counter drop comment "campus-fix: block DoT TCP/853"
+	oifname != "lo" oifname != "br-lan" udp dport 853 counter drop comment "campus-fix: block DoT UDP/853"
+	oifname != "lo" oifname != "br-lan" tcp dport { 137, 139, 445 } counter drop comment "campus-fix: block NetBIOS/SMB egress"
+	oifname != "lo" oifname != "br-lan" udp dport { 137, 138, 139 } counter drop comment "campus-fix: block NetBIOS UDP egress"
+	oifname != "lo" oifname != "br-lan" udp dport { 1900, 3702, 5353, 5355 } counter drop comment "campus-fix: block SSDP/WS-Disc/mDNS/LLMNR egress"
+	oifname != "lo" oifname != "br-lan" icmp type { 13, 14 } counter drop comment "campus-fix: block ICMP timestamp"
+EOF
+		if [ "$IGMP_BLOCK" = "1" ]; then
+			echo '	oifname != "lo" oifname != "br-lan" ip protocol igmp counter drop comment "campus-fix: block IGMP egress"'
+		fi
+		echo '}'
+	fi
+
+	if [ "$QUIC_BLOCK" = "1" ]; then
+		cat <<'EOF'
+
+chain campus_quic_block {
+	type filter hook forward priority filter - 5; policy accept;
+	iifname "br-lan" oifname != "lo" oifname != "br-lan" udp dport 443 counter reject comment "campus-fix: reject QUIC/HTTP3 for fast TCP fallback"
+}
+EOF
+	fi
+
+	if [ "$DOH_BLOCK" = "1" ]; then
+		cat <<'EOF'
+
+set campus_doh_ips4 {
+	type ipv4_addr
+	elements = {
+		1.0.0.1, 1.0.0.2, 1.0.0.3,
+		1.1.1.1, 1.1.1.2, 1.1.1.3,
+		1.12.12.12,
+		8.8.4.4, 8.8.8.7, 8.8.8.8,
+		9.9.9.9, 9.9.9.10, 9.9.9.11,
+		77.88.8.1, 77.88.8.8,
+		94.140.14.14, 94.140.15.15,
+		114.114.114.114, 114.114.115.115,
+		119.28.28.28, 119.29.29.29,
+		120.53.53.53,
+		149.112.112.9, 149.112.112.112,
+		180.76.76.76,
+		208.67.220.220, 208.67.222.222,
+		223.5.5.5, 223.6.6.6
+	}
+}
+
+chain campus_doh_block {
+	type filter hook forward priority filter - 4; policy accept;
+	iifname "br-lan" oifname != "lo" oifname != "br-lan" ip daddr @campus_doh_ips4 tcp dport 443 counter reject comment "campus-fix: reject LAN client direct DoH"
+}
+EOF
+	fi
+
+	if [ "$STUN_BLOCK" = "1" ]; then
+		cat <<'EOF'
+
+chain campus_stun_block {
+	type filter hook forward priority filter - 3; policy accept;
+	iifname "br-lan" oifname != "lo" oifname != "br-lan" udp dport { 3478, 5349, 19302 } counter drop comment "campus-fix: block STUN/WebRTC UDP probes"
+}
+EOF
+	fi
+
+	# --- 4. NAT prerouting: DNS / NTP / 明文 HTTP UA 改写重定向 ---
+	if [ "$DNS_REDIRECT" = "1" ]; then
+		cat <<'EOF'
+
+chain campus_dns_redirect {
+	type nat hook prerouting priority dstnat + 5; policy accept;
+	iifname "br-lan" udp dport 53 counter redirect to :53 comment "campus-fix: force LAN DNS UDP to router"
+	iifname "br-lan" tcp dport 53 counter redirect to :53 comment "campus-fix: force LAN DNS TCP to router"
+}
+EOF
+	fi
+
+	if [ "$NTP_REDIRECT" = "1" ]; then
+		cat <<'EOF'
+
+chain campus_ntp_redirect {
+	type nat hook prerouting priority dstnat + 6; policy accept;
+	iifname "br-lan" udp dport 123 counter redirect to :123 comment "campus-fix: force LAN NTP to router"
+}
+EOF
+	fi
+
+	emit_ua=0
+	if [ "$UA_REWRITE" = "1" ]; then
+		case "$mode_ua" in
+			force) emit_ua=1 ;;
+			none)  emit_ua=0 ;;
+			auto)  uaproxy_running && emit_ua=1 ;;
+		esac
+	fi
+
+	if [ "$emit_ua" = "1" ]; then
+		ports_csv=$(printf '%s' "$UA_PORTS" | sed 's/ /, /g')
+		cat <<EOF
+
+set campus_uaproxy_bypass4 {
+	type ipv4_addr
+	flags interval
+	elements = {
+		3.3.3.3,
+		10.0.0.0/8,
+		100.64.0.0/10,
+		127.0.0.0/8,
+		169.254.0.0/16,
+		172.16.0.0/12,
+		192.168.0.0/16,
+		224.0.0.0/4,
+		240.0.0.0/4
+	}
+}
+
+chain campus_uaproxy_redirect {
+	type nat hook prerouting priority dstnat + 7; policy accept;
+	iifname "br-lan" meta mark & 0x40000000 == 0 ip daddr != @campus_uaproxy_bypass4 tcp dport { $ports_csv } counter redirect to :$UA_LISTEN_PORT comment "campus-fix: redirect cleartext HTTP to campus-uaproxy"
+}
+EOF
+	fi
+}
+
+# 用真实 nft -c 校验 drop-in 语法与内核语义
+validate_nft_file() {
+	cand=$1
+	chk="/tmp/campus-antidetect-check.$$.nft"
+	{
+		echo 'table inet fw4check {'
+		cat "$cand"
+		echo '}'
+	} > "$chk"
+	nft -c -f "$chk" >/dev/null 2>&1
+	rc=$?
+	rm -f "$chk"
+	return $rc
+}
+
+apply_nft() {
+	is_boot=0
+	mode_ua=auto
+	for arg in "$@"; do
+		case "$arg" in
+			--boot) is_boot=1 ;;
+			--no-ua) mode_ua=none ;;
+			--force-ua) mode_ua=force ;;
+		esac
+	done
+
+	load_cfg
+	mkdir -p "$(dirname "$NFT_FILE")" 2>/dev/null
+	tmp="$NFT_FILE.$$"
+	skip_tcpts=0
+	skip_flowcap=0
+
+	render_nft "$mode_ua" "$skip_tcpts" "$skip_flowcap" > "$tmp" || { rm -f "$tmp"; return 1; }
+
+	if command -v nft >/dev/null 2>&1; then
+		if ! validate_nft_file "$tmp"; then
+			# 逐步降级可能受内核版本影响的规则（先退 flowcap，再退 tcpts_strip）
+			if [ "$FLOWCAP_EN" = "1" ]; then
+				skip_flowcap=1
+				render_nft "$mode_ua" "$skip_tcpts" "$skip_flowcap" > "$tmp"
+				if validate_nft_file "$tmp"; then
+					warn_add "当前内核不支持 ct count 动态集合，已自动跳过每主机流数上限规则"
+				fi
+			fi
+		fi
+		if ! validate_nft_file "$tmp" && [ "$TCPTS_STRIP" = "1" ]; then
+			skip_tcpts=1
+			render_nft "$mode_ua" "$skip_tcpts" "$skip_flowcap" > "$tmp"
+			if validate_nft_file "$tmp"; then
+				warn_add "当前内核不支持 reset tcp option timestamp，已自动跳过 TCP 时间戳剥离规则"
+			fi
+		fi
+		if ! validate_nft_file "$tmp"; then
+			warn_add "nftables 规则校验失败，保持现有规则不变以避免影响防火墙"
+			rm -f "$tmp"
+			return 3
+		fi
+	fi
+
+	changed=0
+	if ! cmp -s "$tmp" "$NFT_FILE" 2>/dev/null; then
+		mv "$tmp" "$NFT_FILE"
+		changed=1
+	else
+		rm -f "$tmp"
+	fi
+
+	if [ "$changed" = "1" ] && [ "$is_boot" = "0" ]; then
+		fw4 -q reload >/dev/null 2>&1 || /etc/init.d/firewall reload >/dev/null 2>&1
+	fi
+	return 0
+}
+
+render_dnsmasq() {
+	force_doh=${1:-0}
+	load_cfg
+
+	echo '# 由 /usr/libexec/campus-antidetect/ctl 生成，请勿手动修改'
+	if [ "$ENABLED" != "1" ]; then
+		echo '# campus-antidetect 已关闭'
+		return 0
+	fi
+
+	if [ "$DOH_BLOCK" = "1" ]; then
+		cat <<'EOF'
+# 通知浏览器与系统自动禁用 DoH / iCloud 私密中继 / DDR 自动升级，避免旁路路由器 DNS
+address=/use-application-dns.net/
+address=/mask.icloud.com/
+address=/mask-h2.icloud.com/
+address=/_dns.resolver.arpa/
+# 拦截常见公共 DoH 域名，强制回退到路由器 dnsmasq
+address=/dns.google/
+address=/google-public-dns-a.google.com/
+address=/8888.google/
+address=/cloudflare-dns.com/
+address=/one.one.one.one/
+address=/cloudflare-china.com/
+address=/dns.quad9.net/
+address=/dns9.quad9.net/
+address=/doh.opendns.com/
+address=/dns.opendns.com/
+address=/dns.adguard-dns.com/
+address=/adguard-dns.io/
+address=/dns.nextdns.io/
+address=/nextdns.io/
+address=/doh.dns.sb/
+address=/dns.sb/
+address=/doh.360.cn/
+address=/doh.pub/
+address=/dot.pub/
+address=/dns.pub/
+address=/dns.alidns.com/
+address=/dns.mullvad.net/
+address=/doh.cleanbrowsing.org/
+EOF
+	fi
+
+	if [ "$UPSTREAM_DOH" = "1" ] && [ "$force_doh" = "1" ]; then
+		echo '# 上游加密 DNS（由本地 https-dns-proxy 转发）'
+		case "$UPSTREAM_DOH_PROVIDER" in
+			cn)
+				echo 'server=127.0.0.1#5053'
+				echo 'server=127.0.0.1#5054'
+				;;
+			*)
+				echo 'server=127.0.0.1#5053'
+				;;
+		esac
+		wan_dns=$(wan_dns_servers)
+		if [ -n "$wan_dns" ] && [ -n "$DOH_BYPASS_DOMAINS" ]; then
+			echo '# 校园网与校内例外域名直连 WAN DHCP DNS'
+			for dom in $DOH_BYPASS_DOMAINS; do
+				for ip in $wan_dns; do
+					printf 'server=/%s/%s\n' "$dom" "$ip"
+				done
+			done
+		fi
+	fi
+}
+
+configure_https_dns_proxy() {
+	[ -x "$DOH_INIT" ] || return 1
+	load_cfg
+
+	# 关闭 https-dns-proxy 自身对 dnsmasq 和 fw4 的自动改写，由本控制器统一托管避免冲突
+	while uci -q delete https-dns-proxy.@https-dns-proxy[0] >/dev/null 2>&1; do :; done
+	uci -q batch <<'UCI'
+set https-dns-proxy.config=main
+set https-dns-proxy.config.dnsmasq_config_update='-'
+set https-dns-proxy.config.force_dns='0'
+set https-dns-proxy.config.canary_domains_icloud='0'
+set https-dns-proxy.config.canary_domains_mozilla='0'
+UCI
+
+	case "$UPSTREAM_DOH_PROVIDER" in
+		alidns)
+			uci -q batch <<'UCI'
+add https-dns-proxy https-dns-proxy
+set https-dns-proxy.@https-dns-proxy[-1].listen_addr='127.0.0.1'
+set https-dns-proxy.@https-dns-proxy[-1].listen_port='5053'
+set https-dns-proxy.@https-dns-proxy[-1].resolver_url='https://dns.alidns.com/dns-query'
+set https-dns-proxy.@https-dns-proxy[-1].bootstrap_dns='223.5.5.5,223.6.6.6'
+UCI
+			;;
+		dnspod)
+			uci -q batch <<'UCI'
+add https-dns-proxy https-dns-proxy
+set https-dns-proxy.@https-dns-proxy[-1].listen_addr='127.0.0.1'
+set https-dns-proxy.@https-dns-proxy[-1].listen_port='5053'
+set https-dns-proxy.@https-dns-proxy[-1].resolver_url='https://doh.pub/dns-query'
+set https-dns-proxy.@https-dns-proxy[-1].bootstrap_dns='119.29.29.29,1.12.12.12'
+UCI
+			;;
+		cloudflare)
+			uci -q batch <<'UCI'
+add https-dns-proxy https-dns-proxy
+set https-dns-proxy.@https-dns-proxy[-1].listen_addr='127.0.0.1'
+set https-dns-proxy.@https-dns-proxy[-1].listen_port='5053'
+set https-dns-proxy.@https-dns-proxy[-1].resolver_url='https://cloudflare-dns.com/dns-query'
+set https-dns-proxy.@https-dns-proxy[-1].bootstrap_dns='1.1.1.1,1.0.0.1'
+UCI
+			;;
+		*)
+			uci -q batch <<'UCI'
+add https-dns-proxy https-dns-proxy
+set https-dns-proxy.@https-dns-proxy[-1].listen_addr='127.0.0.1'
+set https-dns-proxy.@https-dns-proxy[-1].listen_port='5053'
+set https-dns-proxy.@https-dns-proxy[-1].resolver_url='https://dns.alidns.com/dns-query'
+set https-dns-proxy.@https-dns-proxy[-1].bootstrap_dns='223.5.5.5,223.6.6.6'
+add https-dns-proxy https-dns-proxy
+set https-dns-proxy.@https-dns-proxy[-1].listen_addr='127.0.0.1'
+set https-dns-proxy.@https-dns-proxy[-1].listen_port='5054'
+set https-dns-proxy.@https-dns-proxy[-1].resolver_url='https://doh.pub/dns-query'
+set https-dns-proxy.@https-dns-proxy[-1].bootstrap_dns='119.29.29.29,1.12.12.12'
+UCI
+			;;
+	esac
+	uci -q commit https-dns-proxy
+	return 0
+}
+
+apply_dns() {
+	is_boot=0
+	[ "$1" = "--boot" ] && is_boot=1
+	load_cfg
+
+	mkdir -p "$DNSMASQ_DIR" 2>/dev/null
+	dhcp_changed=0
+	if [ "$(uci -q get dhcp.@dnsmasq[0].confdir 2>/dev/null)" != "$DNSMASQ_DIR" ]; then
+		uci -q set "dhcp.@dnsmasq[0].confdir=$DNSMASQ_DIR"
+		dhcp_changed=1
+	fi
+
+	doh_active=0
+	if [ "$ENABLED" = "1" ] && [ "$UPSTREAM_DOH" = "1" ]; then
+		if [ -x "$DOH_INIT" ]; then
+			configure_https_dns_proxy
+			"$DOH_INIT" enable >/dev/null 2>&1
+			if [ "$is_boot" = "0" ]; then
+				"$DOH_INIT" restart >/dev/null 2>&1
+				i=0
+				while [ "$i" -lt "$WAIT_LOOPS" ]; do
+					doh_running && break
+					sleep 1
+					i=$((i + 1))
+				done
+				if doh_running; then
+					doh_active=1
+				else
+					warn_add "https-dns-proxy 未就绪，已临时保留普通上游 DNS 防止断网"
+				fi
+			fi
+		else
+			warn_add "系统未安装 https-dns-proxy，上游加密 DNS 未生效"
+		fi
+	else
+		if [ -x "$DOH_INIT" ] && [ "$is_boot" = "0" ]; then
+			"$DOH_INIT" stop >/dev/null 2>&1
+			"$DOH_INIT" disable >/dev/null 2>&1
+		fi
+	fi
+
+	want_noresolv=0
+	[ "$doh_active" = "1" ] && want_noresolv=1
+	cur_noresolv=$(uci -q get dhcp.@dnsmasq[0].noresolv 2>/dev/null)
+	[ -n "$cur_noresolv" ] || cur_noresolv=0
+	if [ "$cur_noresolv" != "$want_noresolv" ]; then
+		uci -q set "dhcp.@dnsmasq[0].noresolv=$want_noresolv"
+		dhcp_changed=1
+	fi
+	[ "$dhcp_changed" = "1" ] && uci -q commit dhcp
+
+	tmp="$DNSMASQ_CONF.$$"
+	render_dnsmasq "$doh_active" > "$tmp" || { rm -f "$tmp"; return 1; }
+
+	if command -v dnsmasq >/dev/null 2>&1 && ! dnsmasq --test -C "$tmp" >/dev/null 2>&1; then
+		warn_add "dnsmasq 配置校验失败，已跳过更新以防 DNS 中断"
+		rm -f "$tmp"
+		return 3
+	fi
+
+	conf_changed=0
+	if ! cmp -s "$tmp" "$DNSMASQ_CONF" 2>/dev/null; then
+		mv "$tmp" "$DNSMASQ_CONF"
+		conf_changed=1
+	else
+		rm -f "$tmp"
+	fi
+
+	if [ "$is_boot" = "0" ] && { [ "$dhcp_changed" = "1" ] || [ "$conf_changed" = "1" ]; }; then
+		"$DNSMASQ_INIT" restart >/dev/null 2>&1 || "$DNSMASQ_INIT" reload >/dev/null 2>&1
+	fi
+	return 0
+}
+
+refresh_dns_bypass() {
+	load_cfg
+	[ "$ENABLED" = "1" ] && [ "$UPSTREAM_DOH" = "1" ] || return 0
+	doh_running || return 0
+	mkdir -p "$DNSMASQ_DIR" 2>/dev/null
+	tmp="$DNSMASQ_CONF.$$"
+	render_dnsmasq 1 > "$tmp" || { rm -f "$tmp"; return 1; }
+	if ! cmp -s "$tmp" "$DNSMASQ_CONF" 2>/dev/null; then
+		if ! command -v dnsmasq >/dev/null 2>&1 || dnsmasq --test -C "$tmp" >/dev/null 2>&1; then
+			mv "$tmp" "$DNSMASQ_CONF"
+			"$DNSMASQ_INIT" reload >/dev/null 2>&1 || "$DNSMASQ_INIT" restart >/dev/null 2>&1
+		else
+			rm -f "$tmp"
+		fi
+	else
+		rm -f "$tmp"
+	fi
+	return 0
+}
+
+sync_system_knobs() {
+	load_cfg
+	# 1) 强制关闭软件/硬件流卸载，防止 established 流绕过 nftables TTL/IP-ID/TCP-TS 规则
+	if [ "$ENABLED" = "1" ] && [ "$DISABLE_OFFLOAD" = "1" ]; then
+		fw_chg=0
+		for key in flow_offloading flow_offloading_hw; do
+			cur=$(uci -q get "firewall.@defaults[0].$key" 2>/dev/null)
+			if [ "$cur" != "0" ]; then
+				uci -q set "firewall.@defaults[0].$key=0"
+				fw_chg=1
+			fi
+		done
+		[ "$fw_chg" = "1" ] && uci -q commit firewall
+	fi
+
+	# 2) IPv6 RA/DHCPv6 联动关闭
+	if [ "$ENABLED" = "1" ] && [ "$IPV6_BLOCK" = "1" ]; then
+		d_chg=0
+		for key in ra dhcpv6; do
+			cur=$(uci -q get "dhcp.lan.$key" 2>/dev/null)
+			if [ "$cur" != "disabled" ]; then
+				uci -q set "dhcp.lan.$key=disabled"
+				d_chg=1
+			fi
+		done
+		[ "$d_chg" = "1" ] && uci -q commit dhcp
+	fi
+}
+
+sync_uaproxy() {
+	is_boot=0
+	[ "$1" = "--boot" ] && is_boot=1
+	load_cfg
+
+	if [ "$ENABLED" = "1" ] && [ "$UA_REWRITE" = "1" ]; then
+		if [ -x "$UAPROXY_BIN" ] && [ -x "$UAPROXY_INIT" ]; then
+			"$UAPROXY_INIT" enable >/dev/null 2>&1
+			if [ "$is_boot" = "0" ]; then
+				"$UAPROXY_INIT" restart >/dev/null 2>&1
+				i=0
+				while [ "$i" -lt "$WAIT_LOOPS" ]; do
+					uaproxy_running && break
+					sleep 1
+					i=$((i + 1))
+				done
+				if ! uaproxy_running; then
+					warn_add "campus-uaproxy 启动未就绪，已跳过 HTTP 透明重定向以防 80 端口断流"
+				fi
+			fi
+		else
+			warn_add "系统缺少 /usr/sbin/campus-uaproxy，明文 HTTP UA 改写未生效"
+		fi
+	else
+		if [ -x "$UAPROXY_INIT" ] && [ "$is_boot" = "0" ]; then
+			"$UAPROXY_INIT" stop >/dev/null 2>&1
+			"$UAPROXY_INIT" disable >/dev/null 2>&1
+		fi
+	fi
+}
+
+apply_all() {
+	is_boot=0
+	[ "$1" = "--boot" ] && is_boot=1
+	warn_clear
+	sync_system_knobs
+	if [ "$is_boot" = "1" ]; then
+		sync_uaproxy --boot
+		apply_dns --boot
+		apply_nft --boot --no-ua
+	else
+		sync_uaproxy
+		apply_dns
+		apply_nft
+	fi
+}
+
+apply_profile() {
+	prof=$1
+	case "$prof" in
+		compatible)
+			uci -q batch <<'UCI'
+set campus-antidetect.main.enabled='1'
+set campus-antidetect.main.profile='compatible'
+set campus-antidetect.main.ttl_mode='128'
+set campus-antidetect.main.ipid_mode='inc'
+set campus-antidetect.main.dscp_normalize='1'
+set campus-antidetect.main.mss_clamp='1'
+set campus-antidetect.main.tcpts_strip='1'
+set campus-antidetect.main.disable_offload='1'
+set campus-antidetect.main.ipv6_block='1'
+set campus-antidetect.main.quic_block='1'
+set campus-antidetect.main.leak_block='1'
+set campus-antidetect.main.ntp_redirect='1'
+set campus-antidetect.main.synrate_enable='1'
+set campus-antidetect.main.synrate_limit='60'
+set campus-antidetect.main.synrate_burst='120'
+set campus-antidetect.main.flowcap_enable='0'
+set campus-antidetect.main.stun_block='0'
+set campus-antidetect.main.igmp_block='0'
+set campus-antidetect.main.dns_redirect='1'
+set campus-antidetect.main.doh_block='0'
+set campus-antidetect.main.upstream_doh='0'
+set campus-antidetect.main.ua_rewrite='0'
+commit campus-antidetect
+UCI
+			;;
+		balanced)
+			uci -q batch <<'UCI'
+set campus-antidetect.main.enabled='1'
+set campus-antidetect.main.profile='balanced'
+set campus-antidetect.main.ttl_mode='128'
+set campus-antidetect.main.ipid_mode='inc'
+set campus-antidetect.main.dscp_normalize='1'
+set campus-antidetect.main.mss_clamp='1'
+set campus-antidetect.main.tcpts_strip='1'
+set campus-antidetect.main.disable_offload='1'
+set campus-antidetect.main.ipv6_block='1'
+set campus-antidetect.main.quic_block='1'
+set campus-antidetect.main.leak_block='1'
+set campus-antidetect.main.ntp_redirect='1'
+set campus-antidetect.main.synrate_enable='1'
+set campus-antidetect.main.synrate_limit='40'
+set campus-antidetect.main.synrate_burst='100'
+set campus-antidetect.main.flowcap_enable='0'
+set campus-antidetect.main.stun_block='0'
+set campus-antidetect.main.igmp_block='0'
+set campus-antidetect.main.dns_redirect='1'
+set campus-antidetect.main.doh_block='1'
+set campus-antidetect.main.upstream_doh='1'
+set campus-antidetect.main.ua_rewrite='1'
+commit campus-antidetect
+UCI
+			;;
+		strict)
+			uci -q batch <<'UCI'
+set campus-antidetect.main.enabled='1'
+set campus-antidetect.main.profile='strict'
+set campus-antidetect.main.ttl_mode='128'
+set campus-antidetect.main.ipid_mode='inc'
+set campus-antidetect.main.dscp_normalize='1'
+set campus-antidetect.main.mss_clamp='1'
+set campus-antidetect.main.tcpts_strip='1'
+set campus-antidetect.main.disable_offload='1'
+set campus-antidetect.main.ipv6_block='1'
+set campus-antidetect.main.quic_block='1'
+set campus-antidetect.main.leak_block='1'
+set campus-antidetect.main.ntp_redirect='1'
+set campus-antidetect.main.synrate_enable='1'
+set campus-antidetect.main.synrate_limit='30'
+set campus-antidetect.main.synrate_burst='80'
+set campus-antidetect.main.flowcap_enable='1'
+set campus-antidetect.main.flowcap_limit='300'
+set campus-antidetect.main.stun_block='1'
+set campus-antidetect.main.igmp_block='1'
+set campus-antidetect.main.dns_redirect='1'
+set campus-antidetect.main.doh_block='1'
+set campus-antidetect.main.upstream_doh='1'
+set campus-antidetect.main.ua_rewrite='1'
+commit campus-antidetect
+UCI
+			;;
+		*)
+			echo "无效档位：$prof（可选 compatible / balanced / strict）" >&2
+			return 2
+			;;
+	esac
+	log "切换防检测档位：$prof"
+	apply_all
+}
+
+validate_and_set() {
+	key=$1
+	val=$2
+	case "$key" in
+		enabled|dscp_normalize|mss_clamp|tcpts_strip|disable_offload|ipv6_block|quic_block|leak_block|ntp_redirect|synrate_enable|flowcap_enable|stun_block|igmp_block|dns_redirect|doh_block|upstream_doh|ua_rewrite|ua_strip_ch|ext_gate_enabled)
+			case "$val" in 0|1) ;; *) echo "参数 $key 仅支持 0 或 1" >&2; return 2 ;; esac
+			;;
+		ttl_mode)
+			case "$val" in 0|64|128) ;; *) echo "ttl_mode 仅支持 0 / 64 / 128" >&2; return 2 ;; esac
+			;;
+		ipid_mode)
+			case "$val" in inc|zero|off) ;; *) echo "ipid_mode 仅支持 inc / zero / off" >&2; return 2 ;; esac
+			;;
+		upstream_doh_provider)
+			case "$val" in cn|alidns|dnspod|cloudflare) ;; *) echo "upstream_doh_provider 无效" >&2; return 2 ;; esac
+			;;
+		ua_preset)
+			case "$val" in windows|macos|fff|custom) ;; *) echo "ua_preset 无效" >&2; return 2 ;; esac
+			;;
+		synrate_limit)
+			in_range "$val" 5 1000 || { echo "synrate_limit 需在 5-1000" >&2; return 2; }
+			;;
+		synrate_burst)
+			in_range "$val" 10 2000 || { echo "synrate_burst 需在 10-2000" >&2; return 2; }
+			;;
+		flowcap_limit)
+			in_range "$val" 20 5000 || { echo "flowcap_limit 需在 20-5000" >&2; return 2; }
+			;;
+		ua_listen_port)
+			in_range "$val" 1024 65535 || { echo "ua_listen_port 需在 1024-65535" >&2; return 2; }
+			;;
+		ua_ports)
+			val=$(sanitize_ports "$val")
+			[ -n "$val" ] || { echo "ua_ports 至少需要一个有效端口" >&2; return 2; }
+			;;
+		doh_bypass_domains)
+			val=$(sanitize_domains "$val")
+			;;
+		ua_custom)
+			val=$(sanitize_ua "$val")
+			;;
+		profile)
+			case "$val" in compatible|balanced|strict|custom) ;; *) echo "profile 无效" >&2; return 2 ;; esac
+			;;
+		*)
+			echo "不支持的配置项：$key" >&2
+			return 2
+			;;
+	esac
+	uci -q set "campus-antidetect.main.$key=$val"
+	return 0
+}
+
+configure_kv() {
+	[ $# -ge 1 ] || { echo "用法：ctl configure key=val ..." >&2; return 2; }
+	uci -q set campus-antidetect.main=main
+	for pair in "$@"; do
+		case "$pair" in
+			*=*)
+				k=${pair%%=*}
+				v=${pair#*=}
+				validate_and_set "$k" "$v" || { uci -q revert campus-antidetect; return 2; }
+				;;
+			*)
+				echo "格式错误：$pair（应为 key=value）" >&2
+				uci -q revert campus-antidetect
+				return 2
+				;;
+		esac
+	done
+	uci -q set campus-antidetect.main.profile='custom'
+	uci -q commit campus-antidetect
+	apply_all
+}
+
+json_str() {
+	printf '"%s"' "$(printf '%s' "$1" | tr '\n' ' ' | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g')"
+}
+
+json_bool() {
+	[ "$1" = "1" ] && printf 'true' || printf 'false'
+}
+
+read_nft_counters() {
+	# 单次 nft 调用聚合全部 campus_* 链的命中包计数与加载状态
+	nft list table inet fw4 2>/dev/null | awk '
+		/^[[:space:]]*chain campus_[a-z0-9_]+[[:space:]]*\{/ {
+			cur = $2
+			sub(/^campus_/, "", cur)
+			loaded[cur] = 1
+			if (!(cur in pkts)) pkts[cur] = 0
+			next
+		}
+		cur != "" && /^[[:space:]]*\}/ { cur = ""; next }
+		cur != "" && /counter packets [0-9]+/ {
+			line = $0
+			sub(/.*counter packets /, "", line)
+			sub(/[^0-9].*/, "", line)
+			pkts[cur] += (line + 0)
+		}
+		END {
+			split("ttl_postrouting tcpts_strip ipid_postrouting dscp_postrouting mss_clamp ipv6_block synrate flowcap leak_block quic_block doh_block stun_block dns_redirect ntp_redirect uaproxy_redirect", arr, " ")
+			printf "{"
+			for (i = 1; i <= length(arr); i++) {
+				k = arr[i]
+				if (i > 1) printf ","
+				printf "\"%s\":{\"loaded\":%s,\"packets\":%d}", k, (loaded[k] ? "true" : "false"), (pkts[k] + 0)
+			}
+			printf "}"
+		}'
+}
+
+read_clients_json() {
+	if [ ! -f "$LEASES_FILE" ]; then
+		printf '[]'
+		return 0
+	fi
+	printf '['
+	first=1
+	while read -r _exp mac ip host _cid; do
+		[ -n "$ip" ] || continue
+		[ "$first" = "1" ] || printf ','
+		first=0
+		[ "$host" = "*" ] && host=""
+		printf '{"ip":%s,"mac":%s,"host":%s}' "$(json_str "$ip")" "$(json_str "$mac")" "$(json_str "$host")"
+	done < "$LEASES_FILE"
+	printf ']'
+}
+
+status_json() {
+	load_cfg
+	off_sw=$(uci -q get firewall.@defaults[0].flow_offloading 2>/dev/null)
+	off_hw=$(uci -q get firewall.@defaults[0].flow_offloading_hw 2>/dev/null)
+	[ -n "$off_sw" ] || off_sw=0
+	[ -n "$off_hw" ] || off_hw=0
+	noresolv=$(uci -q get dhcp.@dnsmasq[0].noresolv 2>/dev/null)
+	[ -n "$noresolv" ] || noresolv=0
+
+	quarantined=0
+	ls "$QUARANTINE_DIR"/*.nft >/dev/null 2>&1 && quarantined=1
+	warn_text=''
+	[ -f "$WARN_FILE" ] && warn_text=$(cat "$WARN_FILE" 2>/dev/null)
+
+	ua_inst=0; [ -x "$UAPROXY_BIN" ] && ua_inst=1
+	ua_run=0; uaproxy_running && ua_run=1
+	doh_inst=0; [ -x "$DOH_INIT" ] && doh_inst=1
+	doh_run=0; doh_running && doh_run=1
+
+	ua_stats_raw='null'
+	if [ -f "$UAPROXY_STATS" ]; then
+		cand=$(tr -d '\r\n' < "$UAPROXY_STATS" 2>/dev/null)
+		case "$cand" in
+			\{*\}) ua_stats_raw=$cand ;;
+		esac
+	fi
+
+	portal_raw='null'
+	if [ -f "$PORTAL_STATUS" ]; then
+		cand=$(tr -d '\r\n' < "$PORTAL_STATUS" 2>/dev/null)
+		case "$cand" in
+			\{*\}) portal_raw=$cand ;;
+		esac
+	fi
+
+	wan_dns_json='['
+	first=1
+	for ip in $(wan_dns_servers); do
+		[ "$first" = "1" ] || wan_dns_json="$wan_dns_json,"
+		first=0
+		wan_dns_json="$wan_dns_json$(json_str "$ip")"
+	done
+	wan_dns_json="$wan_dns_json]"
+
+	counters=$(read_nft_counters)
+	[ -n "$counters" ] || counters='{}'
+	clients=$(read_clients_json)
+
+	printf '{'
+	printf '"config":{'
+	printf '"enabled":%s,' "$(json_bool "$ENABLED")"
+	printf '"profile":%s,' "$(json_str "$PROFILE")"
+	printf '"ttl_mode":%s,' "$(json_str "$TTL_MODE")"
+	printf '"ipid_mode":%s,' "$(json_str "$IPID_MODE")"
+	printf '"dscp_normalize":%s,' "$(json_bool "$DSCP_NORM")"
+	printf '"mss_clamp":%s,' "$(json_bool "$MSS_CLAMP")"
+	printf '"tcpts_strip":%s,' "$(json_bool "$TCPTS_STRIP")"
+	printf '"disable_offload":%s,' "$(json_bool "$DISABLE_OFFLOAD")"
+	printf '"ipv6_block":%s,' "$(json_bool "$IPV6_BLOCK")"
+	printf '"quic_block":%s,' "$(json_bool "$QUIC_BLOCK")"
+	printf '"leak_block":%s,' "$(json_bool "$LEAK_BLOCK")"
+	printf '"ntp_redirect":%s,' "$(json_bool "$NTP_REDIRECT")"
+	printf '"synrate_enable":%s,' "$(json_bool "$SYNRATE_EN")"
+	printf '"synrate_limit":%s,' "$SYNRATE_LIMIT"
+	printf '"synrate_burst":%s,' "$SYNRATE_BURST"
+	printf '"flowcap_enable":%s,' "$(json_bool "$FLOWCAP_EN")"
+	printf '"flowcap_limit":%s,' "$FLOWCAP_LIMIT"
+	printf '"stun_block":%s,' "$(json_bool "$STUN_BLOCK")"
+	printf '"igmp_block":%s,' "$(json_bool "$IGMP_BLOCK")"
+	printf '"dns_redirect":%s,' "$(json_bool "$DNS_REDIRECT")"
+	printf '"doh_block":%s,' "$(json_bool "$DOH_BLOCK")"
+	printf '"upstream_doh":%s,' "$(json_bool "$UPSTREAM_DOH")"
+	printf '"upstream_doh_provider":%s,' "$(json_str "$UPSTREAM_DOH_PROVIDER")"
+	printf '"doh_bypass_domains":%s,' "$(json_str "$DOH_BYPASS_DOMAINS")"
+	printf '"ua_rewrite":%s,' "$(json_bool "$UA_REWRITE")"
+	printf '"ua_ports":%s,' "$(json_str "$UA_PORTS")"
+	printf '"ua_preset":%s,' "$(json_str "$UA_PRESET")"
+	printf '"ua_custom":%s,' "$(json_str "$UA_CUSTOM")"
+	printf '"ua_strip_ch":%s,' "$(json_bool "$UA_STRIP_CH")"
+	printf '"ua_listen_port":%s,' "$UA_LISTEN_PORT"
+	printf '"ext_gate_enabled":%s,' "$(json_bool "$EXT_GATE_ENABLED")"
+	printf '"ext_socks_upstream":%s' "$(json_str "$EXT_SOCKS_UPSTREAM")"
+	printf '},'
+	printf '"runtime":{'
+	printf '"flow_offloading":%s,' "$(json_bool "$off_sw")"
+	printf '"flow_offloading_hw":%s,' "$(json_bool "$off_hw")"
+	printf '"fw4guard_quarantined":%s,' "$(json_bool "$quarantined")"
+	printf '"warning":%s,' "$(json_str "$warn_text")"
+	printf '"uaproxy_installed":%s,' "$(json_bool "$ua_inst")"
+	printf '"uaproxy_running":%s,' "$(json_bool "$ua_run")"
+	printf '"uaproxy_stats":%s,' "$ua_stats_raw"
+	printf '"doh_installed":%s,' "$(json_bool "$doh_inst")"
+	printf '"doh_running":%s,' "$(json_bool "$doh_run")"
+	printf '"dnsmasq_noresolv":%s,' "$(json_bool "$noresolv")"
+	printf '"wan_dns":%s' "$wan_dns_json"
+	printf '},'
+	printf '"counters":%s,' "$counters"
+	printf '"clients":%s,' "$clients"
+	printf '"portal":%s' "$portal_raw"
+	printf '}\n'
+}
+
+with_lock() {
+	command -v lock >/dev/null 2>&1 && lock "$LOCK_FILE"
+	"$@"
+	rc=$?
+	command -v lock >/dev/null 2>&1 && lock -u "$LOCK_FILE"
+	return $rc
+}
+
+cmd=$1
+[ $# -gt 0 ] && shift
+
+case "$cmd" in
+	status)
+		status_json
+		;;
+	render-nft)
+		mode=auto
+		[ "$1" = "--force-ua" ] && mode=force
+		[ "$1" = "--no-ua" ] && mode=none
+		render_nft "$mode" 0 0
+		;;
+	render-dnsmasq)
+		force_doh=0
+		[ "$1" = "--force-doh" ] && force_doh=1
+		render_dnsmasq "$force_doh"
+		;;
+	apply)
+		with_lock apply_all "$@"
+		;;
+	apply-nft)
+		with_lock apply_nft "$@"
+		;;
+	apply-dns)
+		with_lock apply_dns "$@"
+		;;
+	refresh-dns-bypass)
+		with_lock refresh_dns_bypass
+		;;
+	profile)
+		[ $# -eq 1 ] || { echo '用法：ctl profile <compatible|balanced|strict>' >&2; exit 2; }
+		with_lock apply_profile "$1"
+		;;
+	configure)
+		with_lock configure_kv "$@"
+		;;
+	resolve-ua)
+		load_cfg
+		resolve_target_ua "$UA_PRESET" "$UA_CUSTOM"
+		printf '\n'
+		;;
+	*)
+		echo '用法：ctl status | render-nft | render-dnsmasq | apply | apply-nft | apply-dns | refresh-dns-bypass | profile <name> | configure k=v ...' >&2
+		exit 2
+		;;
+esac

@@ -1,0 +1,26 @@
+#!/bin/sh
+# campus-fix v2.17: 校园网多设备反检测中心首刷初始化
+# 执行顺序为 87（早于 89-campus-fw4guard 的 S10 干跑校验），确保首刷时
+# flow_offloading=0、dnsmasq confdir、预渲染的 10-campus-antidetect.nft 与服务注册全部就绪。
+
+chmod 0755 /usr/libexec/campus-antidetect/ctl \
+	/etc/init.d/campus-uaproxy \
+	/etc/init.d/campus-antidetect \
+	/etc/hotplug.d/iface/60-campus-antidetect 2>/dev/null
+[ -f /usr/sbin/campus-uaproxy ] && chmod 0755 /usr/sbin/campus-uaproxy
+
+mkdir -p /etc/dnsmasq.d
+
+# 应用首刷静态配置（不触发服务重启，由开机序列 S18 fw4guard -> S19 firewall -> S50 uaproxy -> S55 antidetect 依次拉起）
+/usr/libexec/campus-antidetect/ctl apply --boot >/dev/null 2>&1
+
+/etc/init.d/campus-uaproxy enable 2>/dev/null
+/etc/init.d/campus-antidetect enable 2>/dev/null
+
+# 保留配置文件与规则状态以便后续有条件升级
+for f in /etc/config/campus-antidetect; do
+	grep -qxF "$f" /etc/sysupgrade.conf 2>/dev/null || echo "$f" >> /etc/sysupgrade.conf
+done
+
+rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
+exit 0
