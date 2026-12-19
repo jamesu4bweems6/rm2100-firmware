@@ -1,0 +1,8 @@
+#!/bin/sh
+# The overlay supplies all code. Never regenerate or overwrite saved credentials.
+chmod 0600 /etc/config/campusauth || exit 1
+chmod 0755 /etc/init.d/campus-portal || exit 1
+/etc/init.d/campus-portal enable || exit 1
+/etc/init.d/campus-portal start || exit 1
+rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
+exit 0

@@ -3,7 +3,7 @@
 红米 RM AC2100（MediaTek MT7621A，128MB RAM / 16MB flash）专用 OpenWrt 固件，
 内置**校园网多设备检测规避**套件，通过 GitHub Actions 云端构建，本机无需 Linux 环境。
 
-**当前固件版本：v2.15.1**（刷入后 `cat /etc/campus-fix-version` 查询；LuCI 页脚也显示 `campus-fix vX.Y.Z`）
+**当前固件版本：v2.16.1**（刷入后 `cat /etc/campus-fix-version` 查询；LuCI 页脚也显示 `campus-fix vX.Y.Z`）
 
 **内网文件互传「邻传」**：连在这台路由器上的手机、电脑用浏览器打开 `http://路由器LAN地址:8080/`（默认 [192.168.1.1:8080](http://192.168.1.1:8080/)）就能互相看到，直接发文件和文字，不用装应用、不用登录后台、不经过外网。详见下方「内网文件互传」一节和 [使用、安装与验证说明](docs/lan-transfer.md)。
 
@@ -29,15 +29,13 @@
 | IPv6 泄漏 | LAN 默认关 RA/DHCPv6 | `99-campus-fix-banner` |
 | MSS 指纹混合 | WAN 出向 SYN 的 TCP MSS 统一 clamp 到路径 MTU（灰度回归，fw4guard 兜底） | `25-campus-mss.nft` `campus_mss_clamp` |
 | 聚合 SYN 速率 | LAN 全桥聚合新建连接速率上限 40/s（burst 100）：多设备突发叠加是「代理行为」判定的主要速率信号；stateless limit（非 meter/ct-count，避 v2.7.0 内核兼容雷） | `30-campus-synrate.nft` `campus_synrate` |
-| 认证客户端签名 | **v2.10 核心**：daemon/rpcd 的认证流量从「裸 quickauth」升级为完整浏览器会话形态——curl 带 ABMS cookie jar（portal.do 的 Set-Cookie 全程回传）、导航/XHR/CSS/JS 分模式 Accept 头集（HAR 逐条对齐 Chrome/152）、Referer 链（网关→portal.do→quickauth）、认证前加载页面+静态资产前奏、模拟输入间隔（三段 1~3s 抖动）；镜像内置 curl（uclient-fetch 无 --header/--cookie，永远补不齐这套头） | `93-campus-auth` `build.yml` |
 | 随机 MAC 追踪 | AC 有 randomMacTrace/macChange 字段+macAuth 长效 cookie，专项追踪本地管理地址（LAA）与 MAC 变更史。v2.10 起 rotate 生成真实厂商 OUI 全球单播 MAC（Intel/Realtek/Dell/VMware 池），LuCI 页面红字警告「被封后勿换 MAC 重试」 | `95-campus-mac-luci` |
-| 代理行为封禁识别 | quickauth 应答含「禁用/禁止/代理行为/封禁」即解析分钟数，banned 状态静默到期（重复尝试会加重标记）；封禁截止时间**持久化**——daemon 崩溃重启/路由器重启也不会撞回封禁期，LuCI「立即认证」按钮在封禁期直接拒绝 | `93-campus-auth` |
-| 探测行为签名 | 稳态在线时每周期只剩 1 次 ping qq.com（劫持探测/generate_204 仅在需要时跑）；抖动加宽到 ±35% 且修复单侧钳位 bug；非校园网指数退避期间完全零外探 | `93-campus-auth` |
-| 上游 DNS 瘫痪韧性 | dnsmasq 并发查询上限 150→500、负缓存 10s；daemon 状态区分停机/非停机时段断网 | `98-campus-dhcp-fingerprint` `93-campus-auth` |
+| 校园网等待期 | 服务器限制重试时暂停自动和手动请求，保存截止时间 | `campus-portal/worker.uc` |
+| DNS 并发查询 | dnsmasq 并发查询上限 500，负缓存 10 秒 | `98-campus-dhcp-fingerprint` |
 | 栈指纹 | tcp_timestamps/window_scaling 保持开启、rp_filter 开 | `97-campus-wan-hygiene` |
 | IP-MAC 绑定 / 客户端数 | NAT 天然只暴露路由器单 MAC + 单认证会话 | 无需配置 |
 | UA/系统指纹 | 路由器层无法改写 HTTPS 内 UA；QUIC 已封后用终端浏览器扩展做 UA 一致化 | 终端侧 |
-| Portal 认证 | 校园网 Portal 自动登录/掉线重连（quickauth 协议，凭据存路由器） | LuCI「校园网认证」页面 |
+| Portal 认证 | 从 3.3.3.3 检测会话，支持自动登录、手动下线及按星期和时间段重连 | LuCI「校园网认证」页面 |
 
 ### 可选开关（默认关，按需开）
 
@@ -67,26 +65,15 @@
   想跟随浏览器就改回 `auto`）
 - `include_luci=false` 构建时不含主题与语言包（纯 CLI）
 
-### 校园网认证（LuCI「校园网认证」页面）
+### 校园网认证（LuCI「网络 → 校园网认证」）
 
-基于认证流程抓包逆向实现的 Portal 自动认证：
+点 **仅检测** 确认当前连接，填写学号和密码后点 **保存并登录**。启用自动认证后默认每 90 秒检测一次。可设置运行星期和跨午夜时段。手动下线成功或密码被拒时暂停自动重试，重新保存或登录后恢复。
 
-- **自动登录**：填学号密码并启用后，后台守护进程每 90 秒（可调）检测一次；
-  被踢下线后自动重新认证，无需手动开认证页
-- **检测机制**：未认证时 AC 劫持任意 80 端口请求（探测点 3.3.3.3/10.0.0.1，
-  3.3.3.3 为校方公告的 portal 入口）；在线判定以「ping qq.com 域名解析通」
-  为第一信号（未认证与停机时 DNS 均死、但 ping IP 均通——ICMP 对 IP 永远
-  不能当在线依据），HTTP generate_204 为兜底
-- **三态识别**：同一探测点 3.3.3.3 的应答即可区分三种状态——未认证=跳
-  portal.do 登录页 / 已认证=跳 portalLogout.do（跳转含 logout 即排除）/
-  停机=应答「该时间段不在可用区间」类拒绝文案（关键词：不在可用/可用区间/
-  时间段/暂停/停机/维护），状态栏显示 maintenance 并静默等待到点恢复
-- **手动操作**：页面提供「登录/下线」按钮即时操作，实时显示认证状态
-- **凭据安全**：学号密码存在 `/etc/config/campusauth`（权限 0600，仅 root 可读）
-- **认证协议**：GET `quickauth.do`（明文 HTTP，该校部署未启用 RSA 加密）；
-  code=0 成功 / 201 已在线 / 236-238 需设备绑定（需手动处理）/ -1 失败重试
-- **注意**：密码经明文 HTTP 传输给认证服务器——这是该校 Portal 本身的协议设计，
-  与本固件无关；有线/无线校园网内嗅探者理论上可见
+默认在次日为普通周一至周五时，于 23:30 暂停自动认证，次日 06:30 恢复检测。周五、周六和放假前一晚照常运行。可在 LuCI 调整恢复时间、补充校历假期，详见[夜间断网规则](docs/campus-portal.md#夜间断网规则)。
+
+每次从 [http://3.3.3.3/](http://3.3.3.3/) 进入，根据学校的跳转区分登录页和已有会话。已在线时不重复提交凭据。登录地址限定为校内 `10.1.110.2`。学校的认证协议使用明文 HTTP，请仅在可信校园网中使用。密码保存在路由器的 `/etc/config/campusauth`，权限 0600。
+
+新固件已内置该模块。已有设备可使用独立安装包替换旧认证程序，见[安装与排查说明](docs/campus-portal.md)。
 
 ### 内网文件互传「邻传」（LuCI「服务 → 内网文件互传」）
 
@@ -139,7 +126,7 @@
 ## 使用方法
 
 1. **构建**：本仓库已配好 Actions。进 **Actions → Build RM AC2100 OpenWrt
-   firmware → Run workflow**，默认参数（24.10.2 + LuCI + Argon 主题 + 简体中文 + v2.15.1）直接 Run，
+   firmware → Run workflow**，默认参数（24.10.2 + LuCI + Argon 主题 + 简体中文 + v2.16.1）直接 Run，
    约 3-5 分钟出包。可调输入：
    - `openwrt_version`：OpenWrt 底包版本
    - `include_luci`：是否带 LuCI（false = 纯 CLI，省内存）
@@ -171,14 +158,14 @@
 ## 首次进系统检查清单
 
 ```
-cat /etc/campus-fix-version        # 应显示 2.15.1
+cat /etc/campus-fix-version        # 应显示 2.16.1
 nft list chain inet fw4 campus_ttl_postrouting     # counter 在涨 = TTL 归一生效
 nft list chain inet fw4 campus_quic_block          # drop 在涨 = 有客户端试图 QUIC
 nft list chain inet fw4 campus_leak_block          # 发现协议封锁生效
 logread -e campus-fw4guard                         # 应有 dry-run OK（无输出=无 drop-in 或未跑）
 nft list chain inet fw4 campus_mss_clamp           # counter 在涨 = MSS 归一生效
 nft list chain inet fw4 campus_synrate             # counter 在涨 = 聚合 SYN 限速在丢突发
-cat /etc/campus-auth.banuntil 2>/dev/null          # 存在且未过期 = 代理行为封禁静默期
+ubus call campus.portal status                     # 最近一次校园网认证状态
 uci -q get network.wan.macaddr     # 自定义 WAN MAC（若通过 LuCI 设置过；出厂 MAC 时为空）
 ```
 
@@ -210,10 +197,8 @@ uci -q get network.wan.macaddr     # 自定义 WAN MAC（若通过 LuCI 设置�
 |---|---|
 | TTL 改过仍被踢 | v2.10 已覆盖 TTL/IP-ID/DSCP/QUIC/DNS/DHCP/MAC/MSS/聚合SYN速率/探测签名/封禁持久化静默/**认证客户端签名（浏览器会话形态）**/随机MAC追踪；再被踢说明检测在 TLS 指纹（JA3/JA4）层，需终端侧配合（浏览器扩展统一 UA） |
 | 日志刷 "Maximum number of concurrent DNS queries reached" | 上游 DNS 瘫痪时 LAN 客户端重试堆积。v2.7.2 已调 dnsforwardmax=500 + 负缓存 10s 缓解；若仍频繁出现，检查上游 DNS 是否长期不可用（换 223.5.5.5 等公共 DNS 做转发）
-| 手动下线报「下线失败（code=1）」 | v2.7.4 已修：下线请求 portaltype 对齐官方 logout 页的空串（原硬编码 0 被 AC 拒绝）；LuCI 通知现在同时显示服务端 message |
-| 勾选自动认证后不认证、日志报 HTTP dead | v2.7.0-2.7.2 的致命 bug：uclient-fetch **没有** --header 选项，v2.7.0 加上的 --header 让所有请求静默失败（usage 错误被 2>/dev/null 吞掉）→ 探测不到劫持页 → 永远不会走认证路径。v2.7.3 已移除全部 --header 用法 |
-| daemon 报 "HTTP dead, ICMP alive" 但不是停机时段 | v2.7.2 起状态与日志区分「停机时段」与「非停机时段（疑似上游 DNS 故障）」；同时修复移动 WiFi 上级路由占用 10.0.0.1 导致退避永不生效的漏洞（现仅劫持跳转/真实可达才复位退避） |
-| 触发「代理行为」封禁 | v2.9.0 起封禁期完全静默且**跨重启持久化**（`/etc/campus-auth.banuntil`），到期自动恢复；期间 LuCI「立即认证」也会拒绝并提示到期时间——**请勿反复手动尝试，更不要换 MAC 重试**（AC 的 randomMacTrace/macChange 专项追踪 MAC 变更，换 MAC 本身就是加重标记的行为；v2.10 已在 MAC 页红字警告）。封禁结束后若仍频繁触发：先看 `nft list chain inet fw4 campus_synrate` drop 计数（聚合速率是否常态超限），再确认终端是否开着代理/VPN 客户端，最后确认 WAN MAC 是全球单播（`ip link show wan`，第一字节第二位十六进制应为 0/4/8/c 结尾——LAA 形态如 56:xx 会被标记） |
+| 校园网认证未启动或检测失败 | 查看 `ubus call campus.portal status`，确认服务运行、WAN 接入校园网，点击「仅检测」。详见[认证状态说明](docs/campus-portal.md)。 |
+| 服务器限制重试 | 等待页面显示的截止时间，期间手动和自动认证均暂停。 |
 | 刷后 LAN 不通 / 拿不到 IP | `logread -e campus-fw4guard` —— v2.7.1 起规则集加载失败会自动隔离 `/etc/nftables.d/` 下全部 drop-in 并按原厂防火墙起网（日志可见），LAN 永不再因规则挂掉 |
 | 改 MAC 后无法上网 | 认证会话绑旧 MAC——认证页重新登录 |
 | 「校园网 MAC」页点「生成」报 MAC 生成失败（Network 面板看 rpcd 应答正常） | v2.8.1 已修：前端 rpc.declare 的 `expect:{'mac':''}` 把应答解包成裸字符串，`ret.mac` 为 undefined 走了失败分支（livemac 同因致「实际 MAC」恒显未知）。改 `expect:{}` 取完整对象 |
@@ -231,6 +216,11 @@ files/
 │   ├── 20-campus-egress-hygiene.nft # DoT/发现协议/ICMP-ts 封锁 + NTP 重定向 + 可选开关
 │   ├── 25-campus-mss.nft           # MSS clamp（v2.8.0 灰度回归，fw4guard 兜底）
 │   └── 30-campus-synrate.nft       # 聚合 LAN SYN 速率上限（v2.9.0 单条灰度，stateless limit）
+├── etc/init.d/campus-portal         # 校园网认证服务
+├── etc/config/campusauth            # 本机凭据与运行计划
+├── usr/share/campus-portal/         # 门户协议、HTTP 会话与调度
+├── usr/share/rpcd/ucode/campus-portal  # 设置与异步操作
+├── www/luci-static/resources/view/campus-portal-v2.js  # 校园网认证页
 ├── etc/init.d/lan-transfer          # 邻传：常驻 HTTP（仅 LAN IPv4）+ 测速 + 内网 STUN；缺少 socket 时回退 CGI
 ├── etc/config/lan-transfer          # 邻传开关与端口
 ├── usr/share/lan-transfer/          # 页面（www/）、共享 API（api.uc）、HTTP（transfer.uc）、STUN（stun.uc）
@@ -247,7 +237,7 @@ files/
     ├── 89-campus-fw4guard           # fw4 规则集自检：加载失败自动隔离 drop-in（保 LAN 永不死）
     ├── 90-remote-wol                # 远程开机首刷：配置权限并注册服务
     ├── 92-lan-transfer              # 邻传首刷：注册并当场启动服务
-    ├── 93-campus-auth               # 自动认证 daemon + LuCI 认证页 + rpcd 后端（v2.10 浏览器会话形态）
+    ├── 93-campus-portal             # 设置认证配置权限并启用服务
     ├── 94-campus-luci-i18n          # LuCI 默认简体中文
     ├── 95-campus-mac-luci           # LuCI「Campus MAC」页面（v2.10 起生成全球单播 OUI MAC）
     ├── 96-campus-ntp-server         # 路由器自身 ntpd 开 LAN 监听
@@ -310,10 +300,12 @@ files/
 | v2.14.2 | 修复升级到 v2.14.1 后「检查巴法云」仍误报「主题不存在」：固件内文件的修改时间固定为 OpenWrt 发布日期，uhttpd 也不发 Cache-Control，浏览器会长期使用缓存里的旧诊断脚本和旧 LuCI 视图。诊断脚本改为每次带时间戳加载并校验脚本版本（旧脚本提示 Ctrl+F5）；LuCI 视图改名为 `remote-wol-v3.js`、网页脚本与链接带版本号；路由器里填的主题不在列表里时再用 `getmsg` 单独复核，列表查询失败如实显示原因，不再当成「没有主题」。 |
 | v2.15.0 | 新增「WiFi 仅内网」：LuCI「网络 → WiFi 仅内网」按 SSID 一键禁止上网，连该 WiFi 的设备只能访问路由器和同网段设备，网线设备与其他 WiFi 不受影响；网桥层标记 + fw4 转发链拒绝出外网，新增 kmod-nft-bridge；写入前内核校验、WiFi 重启后自动重建、未就绪不解除限制、设置随升级保留。已在 RM2100 真机部署验证规则、有线与路由器外网正常、WiFi 重启后恢复；真实 WiFi 设备拦截效果待确认。 |
 | v2.15.1 | 远程开机：修复 App / 网页发出开机指令后立即显示「已开机」（那只是指令本身的 on）。路由器收到指令后立即探测、宽限期由 3 分钟缩短为约 20 秒，宽限期结束总会带新时间戳重写真实状态；App 1.0.2 与网页按服务器时间区分「指令」与「路由器确认」，显示「开机中…」直到确认，3 分钟无响应给出网卡排查提示。唤醒脚本每次发 3 轮广播 + 直发 MAC 的魔术包。文档补充「路由器发了唤醒包、电脑没开」的排查（链路状态判断、MAC 被改、网卡高级属性）。LuCI 视图改名 `remote-wol-v4.js`。 |
+| v2.16.0 | 重写校园网认证。手动与自动登录共用一个后台，支持 3.3.3.3 的 HTTP 与页面跳转、在线账号核对、按计划重连和单独安装。 |
+| v2.16.1 | 增加校园网夜间暂停规则，按次日判断周末和节假日，支持校历补充日期和自定义恢复时间。 |
 
 ## 源码回归验证
 
-运行 `python3 tests/test_review_fixes.py`，需要 Python 3.10+、Node.js、curl，以及 BusyBox ash 或 dash。Windows 可使用 Git for Windows。测试使用临时目录及本机 HTTP 服务，不连接校园网；RPC 参数测试使用 Node.js 兼容层；CI 另以固件同版本 ucode 原生执行登录、下线和 MAC 生成冒烟测试。尚未进行真机认证验证。
+运行 `python3 tests/test_review_fixes.py` 检查启动脚本、规则保护和 MAC 页面，依赖 Python、Node.js、BusyBox ash 或 dash。校园网认证的协议、调度、RPC 和页面测试见[认证模块验证](docs/campus-portal.md#验证)。CI 还使用固件同版本的 ucode 运行原生测试。
 
 邻传：`python3 tests/test_lan_transfer.py` 跑后端、二维码、启动脚本、STUN 与文件卫生测试；`python3 tests/test_lan_transfer_daemon.py` 覆盖常驻 HTTP 的真实 TCP、背压及内存配额；浏览器端到端测试见 [docs/lan-transfer.md](docs/lan-transfer.md#验证)。CI 在原生 ucode、常驻 HTTP 和 CGI 回退入口上运行同一组浏览器测试。2026-10-12 已在 RM2100 真机验证常驻中转，三轮 32 MiB 对比的速度中位数从 4.17 MB/s 提升至 6.96 MB/s（约 67%）；尚未实测多台物理 Wi-Fi 设备组合。
 

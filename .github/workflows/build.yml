@@ -14,7 +14,7 @@ on:
       fw_version:
         description: "Firmware version stamp (written to /etc/campus-fix-version and artifact name)"
         required: false
-        default: "2.15.1"
+        default: "2.16.1"
 
 env:
   PROFILE: xiaomi_redmi-router-ac2100
@@ -74,6 +74,8 @@ jobs:
         run: |
           python3 tests/test_review_fixes.py
           python3 tests/test_native_ucode.py
+          python3 tests/test_campus_portal.py
+          node tests/test_campus_portal_web.cjs
           python3 tests/test_lan_transfer.py
           python3 tests/test_lan_speed.py
           python3 tests/test_lan_speed_daemon.py
@@ -180,6 +182,8 @@ jobs:
         run: |
           mkdir -p ib/files
           cp -r files/* ib/files/
+          chmod 0755 ib/files/etc/init.d/campus-portal ib/files/etc/uci-defaults/93-campus-portal
+          chmod 0600 ib/files/etc/config/campusauth
           chmod 0755 ib/files/etc/init.d/lan-transfer ib/files/etc/uci-defaults/92-lan-transfer \
             ib/files/usr/share/lan-transfer/stun.uc ib/files/usr/share/lan-transfer/speed.uc ib/files/usr/share/lan-transfer/transfer.uc ib/files/usr/share/lan-transfer/www/cgi-bin/api \
             ib/files/usr/share/lan-transfer/www/cgi-bin/speed
@@ -190,7 +194,7 @@ jobs:
           chmod 0755 ib/files/usr/libexec/wifi-lanonly/ctl ib/files/etc/hotplug.d/net/60-wifi-lanonly \
             ib/files/etc/uci-defaults/88-wifi-lanonly
           # stamp the firmware version into the overlay
-          FWV="${{ github.event.inputs.fw_version || '2.15.1' }}"
+          FWV="${{ github.event.inputs.fw_version || '2.16.1' }}"
           echo "$FWV" > ib/files/etc/campus-fix-version
           sed -i "s|^echo \".*\" > /etc/campus-fix-version|echo \"$FWV\" > /etc/campus-fix-version|"             ib/files/etc/uci-defaults/99-campus-fix-banner
           echo "firmware version: $FWV"
@@ -248,13 +252,8 @@ jobs:
             # sets zh-cn as default.
             PKGS="$PKGS luci-theme-argon luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn luci-i18n-package-manager-zh-cn"
           fi
-          # v2.10.3: curl —— 反「代理行为」检测的关键依赖。uclient-fetch 无
-          # --header/--cookie，认证请求永远缺 ABMS cookie/Referer/XHR 头集，
-          # 在 S-GDPI 眼里就是「第三方认证客户端」。curl 支持完整浏览器头集
-          # + cookie jar（-c/-b 同一 jar 即浏览器语义）+ --compressed 透明
-          # 解压（quickauth 应答是 gzip）。带 zlib（LIBCURL_ZLIB default y）
-          # 与 ca-bundle（已在镜像里），增量约 +400KB。
-          PKGS="$PKGS kmod-ipt-nat ip6tables-nft iptables-nft curl"
+          # 校园网认证用 curl 维护单次会话，后台直接从 UCI 读取账号。
+          PKGS="$PKGS kmod-ipt-nat ip6tables-nft iptables-nft curl ucode-mod-uci"
           # 邻传：常驻 ucode HTTP + CGI 回退；socket 模块同时用于 HTTP、测速与 STUN。
           PKGS="$PKGS uhttpd ucode ucode-mod-fs ucode-mod-socket"
           # 远程开机：巴法云长连接复用上面的 ucode socket；etherwake 发二层魔术包（约 10KB）
@@ -273,7 +272,7 @@ jobs:
         run: |
           # campus-fix vX.Y.Z 前缀：下载下来一眼可辨版本（breed 刷机界面
           # 只显示文件名，原名一串 openwrt-24.10.2-ramips-... 容易刷错包）
-          FWV="${{ github.event.inputs.fw_version || '2.15.1' }}"
+          FWV="${{ github.event.inputs.fw_version || '2.16.1' }}"
           cd ib/bin/targets/*/*/
           for f in openwrt-*-xiaomi_redmi-router-ac2100-*.bin \
                    openwrt-*-xiaomi_redmi-router-ac2100.manifest; do
@@ -285,15 +284,25 @@ jobs:
           cat sha256sums
           ls -lh campus-fix-v*
 
-      - name: Verify LAN transfer files and packages in the image
+      - name: Verify overlay files and packages in the image
         run: |
           cd ib/bin/targets/*/*/
-          for pkg in uhttpd ucode ucode-mod-fs ucode-mod-socket; do
+          for pkg in uhttpd ucode ucode-mod-fs ucode-mod-socket ucode-mod-uci curl; do
             grep -q "^$pkg - " ./*.manifest || { echo "manifest 缺少 $pkg" >&2; exit 1; }
           done
           work=$(mktemp -d)
           tar -xf ./campus-fix-v*-squashfs-sysupgrade.bin -C "$work"
           root=$(find "$work" -type f -name root | head -n1)
+          for f in etc/config/campusauth etc/init.d/campus-portal etc/uci-defaults/93-campus-portal \
+                   usr/share/campus-portal/control.uc usr/share/campus-portal/http.uc \
+                   usr/share/campus-portal/portal.uc usr/share/campus-portal/worker.uc \
+                   usr/share/rpcd/ucode/campus-portal usr/share/rpcd/acl.d/luci-app-campus-portal.json \
+                   usr/share/luci/menu.d/luci-app-campus-portal.json www/luci-static/resources/view/campus-portal-v2.js; do
+            unsquashfs -cat "$root" "$f" > "$work/check"
+            cmp "$work/check" "$GITHUB_WORKSPACE/files/$f"
+          done
+          unsquashfs -lls "$root" etc/config/campusauth | grep -q '^-rw------- '
+          unsquashfs -lls "$root" etc/init.d/campus-portal | grep -q '^-rwx'
           for f in etc/init.d/lan-transfer etc/config/lan-transfer etc/uci-defaults/92-lan-transfer \
                    usr/share/lan-transfer/stun.uc usr/share/lan-transfer/speed.uc usr/share/lan-transfer/www/index.html usr/share/lan-transfer/www/app.js \
                    usr/share/lan-transfer/api.uc usr/share/lan-transfer/transfer.uc \
@@ -334,13 +343,16 @@ jobs:
             | awk '$1 ~ /^-/ { print; if ($1 !~ /^-rwx/) bad = 1 } END { exit bad }'
           echo "WiFi 仅内网文件、权限与 kmod-nft-bridge 已在镜像内核对"
 
+      - name: Package campus portal add-on
+        run: python3 tools/package_campus_portal.py
+
       - name: Package LAN transfer and speed test add-on
         run: python3 tools/package_lan_transfer.py
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: rm2100-firmware-v${{ github.event.inputs.fw_version || '2.15.1' }}-openwrt-${{ github.event.inputs.openwrt_version || '24.10.2' }}
+          name: rm2100-firmware-v${{ github.event.inputs.fw_version || '2.16.1' }}-openwrt-${{ github.event.inputs.openwrt_version || '24.10.2' }}
           path: |
             ib/bin/targets/*/*/campus-fix-v*-xiaomi_redmi-router-ac2100-squashfs-kernel1.bin
             ib/bin/targets/*/*/campus-fix-v*-xiaomi_redmi-router-ac2100-squashfs-rootfs0.bin
@@ -349,4 +361,6 @@ jobs:
             ib/bin/targets/*/*/sha256sums
             firmware-out/lan-transfer-addon.tar.gz
             firmware-out/lan-transfer-addon.tar.gz.sha256
+            firmware-out/campus-portal-addon.tar.gz
+            firmware-out/campus-portal-addon.tar.gz.sha256
           retention-days: 30

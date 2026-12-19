@@ -1,0 +1,127 @@
+'use strict';
+
+import { readfile, stat, chmod } from 'fs';
+import { cursor } from 'uci';
+import { DIR, acquire, save_file, deadline, valid_time, interval, normalize_holidays, resume_time } from '/usr/share/campus-portal/control.uc';
+
+const PKG = 'campusauth';
+const JOB = DIR + '/job';
+
+function status() {
+	let info = {};
+	try {
+		info = json(readfile(DIR + '/status', 2048) || '{}');
+	} catch (e) { }
+	let pid = trim(readfile('/var/run/campus-portal.pid', 16) || '');
+	let cmd = match(pid, /^[0-9]+$/) ? readfile('/proc/' + pid + '/cmdline', 256) : null;
+	info.running = !!cmd && index(cmd, '/usr/share/campus-portal/worker.uc') >= 0;
+	info.pending = !!stat(JOB);
+	if (info.state == 'cooldown' && info.until <= time())
+		info.state = 'expired';
+	return info;
+}
+
+function settings() {
+	let config = cursor().get_all(PKG, 'login') || {};
+	let days = '';
+	for (let i = 0; i < 7; i++)
+		if (config['day_' + i] == '1')
+			days += i;
+	return {
+		enabled: config.enabled == '1', username: config.username || '',
+		has_password: !!config.password, interval: interval(config.interval),
+		night_pause: config.night_pause != '0', resume_time: resume_time(config),
+		extra_holidays: config.extra_holidays || '',
+		start: config.active_start || '', end: config.active_end || '', days: days
+	};
+}
+
+function update(args) {
+	let uci = cursor();
+	let current = uci.get_all(PKG, 'login');
+	if (!current)
+		return '无法读取认证配置';
+	let name = trim(args.username || '');
+	let secret = args.password || '';
+	if (length(name) > 128 || length(secret) > 256 || match(name + secret, /[\r\n]/))
+		return '账号或密码格式不正确';
+	if (!secret && name !== current.username && name)
+		return '更换学号时请同时填写密码';
+	if ((args.enabled || args.login) && (!name || (!secret && !current.password)))
+		return '请填写学号和密码';
+	if (interval('' + args.interval) !== args.interval || !match(args.days || '', /^[0-6]{0,7}$/))
+		return '请检查检测间隔和星期设置';
+	if (!valid_time(args.start) || !valid_time(args.end) || !!args.start != !!args.end)
+		return '请同时填写开始和结束时间，或全部留空';
+	let resume = args.resume_time ?? resume_time(current);
+	if (!resume || !valid_time(resume) || resume >= '23:30')
+		return '请填写早于 23:30 的恢复时间';
+	let dates = normalize_holidays(args.extra_holidays ?? current.extra_holidays);
+	if (dates == null)
+		return '请检查校历日期，使用 YYYY-MM-DD 或 起始日期~结束日期，多个假期用空格分隔';
+
+	let values = {
+		enabled: args.enabled ? '1' : '0', username: name,
+		password: name ? (secret || current.password || '') : '',
+		night_pause: (args.night_pause ?? (current.night_pause != '0')) ? '1' : '0',
+		resume_time: resume, extra_holidays: dates,
+		interval: '' + args.interval, active_start: args.start || '', active_end: args.end || ''
+	};
+	for (let i = 0; i < 7; i++)
+		values['day_' + i] = index(args.days || '', '' + i) >= 0 ? '1' : '0';
+
+	let changed = false;
+	for (let key, value in values) {
+		if (value === (current[key] ?? ''))
+			continue;
+		if (!uci.set(PKG, 'login', key, value))
+			return '无法写入认证配置';
+		changed = true;
+	}
+	if (changed && (!uci.commit(PKG) || !chmod('/etc/config/campusauth', 384)))
+		return '无法保存认证配置或设置文件权限';
+	return null;
+}
+
+function submit(action, args) {
+	if (!status().running)
+		return { error: '认证服务未运行，请检查 campus-portal 服务' };
+	let lock = acquire();
+	if (!lock)
+		return { error: '正在处理上一项操作，请稍候' };
+	let error = null;
+	if (stat(JOB))
+		error = '已有操作等待执行';
+	else if (action != 'apply' && deadline() > time())
+		error = '认证服务器要求等待，冷却结束后再试';
+	else if (args)
+		error = update(args);
+	if (!error && !save_file(JOB, action))
+		error = '无法通知认证服务';
+	lock.close();
+	return error ? { error: error } : { queued: true };
+}
+
+return {
+	'campus.portal': {
+		status: { call: status },
+		settings: { call: settings },
+		save: {
+			args: { enabled: false, username: '', password: '', interval: 90,
+				start: '', end: '', days: '', login: false,
+				night_pause: true, resume_time: '06:30', extra_holidays: '' },
+			call: function(req) {
+				return submit(req.args.login ? 'login' : 'apply', req.args);
+			}
+		},
+		action: {
+			args: { action: '' },
+			call: function(req) {
+				let action = req.args.action;
+				if (action !== 'check' && action !== 'logout' && action !== 'login')
+					return { error: '不支持的操作' };
+				return submit(action);
+			}
+		}
+	}
+};

@@ -1,6 +1,6 @@
 #!/bin/sh
 # campus-fix v2.3: version stamp (queried via: cat /etc/campus-fix-version)
-echo "2.15.1" > /etc/campus-fix-version
+echo "2.16.1" > /etc/campus-fix-version
 
 # Replace default banner with campus-fix usage notes
 cat > /etc/banner <<EOF
@@ -21,7 +21,7 @@ cat > /etc/banner <<EOF
    ICMP ts(13/14)-> DROP            (campus_leak_block)
    NTP           -> LAN redirected to router ntpd (campus_ntp_redirect)
    WAN MAC       -> 默认出厂 MAC；LuCI 页面 网络 > 校园网 MAC：查看/设置/克隆/换新/复原
-   Portal 认证   -> LuCI 页面 网络 > 校园网认证：自动登录/掉线重连（凭据存 uci；v2.10 起完整浏览器会话形态：ABMS cookie + 静态资产前奏 + XHR 头集）
+   Portal 认证   -> LuCI 网络 > 校园网认证（3.3.3.3，自动登录、检测、下线、定时重连）
    IPv6          -> LAN RA/DHCPv6 off by default (no hop-limit leak path)
 
  Adjust: vi /etc/nftables.d/10-campus-ttl-fix.nft  (TTL 64 <-> 128)

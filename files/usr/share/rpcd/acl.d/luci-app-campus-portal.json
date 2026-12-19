@@ -1,0 +1,7 @@
+{
+	"luci-app-campus-portal": {
+		"description": "Campus portal session and settings",
+		"read": { "ubus": { "campus.portal": [ "status" ] } },
+		"write": { "ubus": { "campus.portal": [ "settings", "save", "action" ] } }
+	}
+}
