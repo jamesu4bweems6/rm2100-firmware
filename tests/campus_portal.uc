@@ -113,6 +113,8 @@ for (let v in jvals) {
 	if (v > jmax) jmax = v;
 }
 check(jmin == 59 && jmax == 121, 'jitter spans both sides +-35%');
+check(jitter(3600, 2520) == 3600 && jitter(3000, 2100) == 3600, 'positive jitter respects one hour cap');
+check(jitter(3600, 0) == 2340, 'negative jitter still applies at the cap');
 check(rand_range(3000, 7000, 0) == 3000 && rand_range(3000, 7000, 4000) == 7000, 'rand_range bounds');
 
 // Same-origin static asset extraction and browser prelude simulation

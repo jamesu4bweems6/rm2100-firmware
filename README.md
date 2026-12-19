@@ -3,7 +3,7 @@
 红米 RM AC2100（MediaTek MT7621A，128MB RAM / 16MB flash）专用 OpenWrt 固件，
 内置**校园网多设备检测规避**套件，通过 GitHub Actions 云端构建，本机无需 Linux 环境。
 
-**当前固件版本：v2.17.2**（刷入后 `cat /etc/campus-fix-version` 查询；LuCI 页脚也显示 `campus-fix vX.Y.Z`）
+**当前固件版本：v2.17.3**（刷入后 `cat /etc/campus-fix-version` 查询；LuCI 页脚也显示 `campus-fix vX.Y.Z`）
 
 **防检测与诊断中心**：LuCI「网络 → 防检测与诊断」统一开关各层多设备反检测规则（TTL/IP-ID/TCP Timestamp 剥离/IPv6 显式阻断/DoH 拦截/上游加密 DNS/明文 HTTP User-Agent 透明改写/流卸载检查），支持一键切换兼容/平衡/严格档位、查看实时规则命中与原始多系统 UA 统计，便于在未知检测机制下逐层排查。详见 [防检测中心说明](docs/campus-antidetect.md)。
 
@@ -133,7 +133,7 @@
 ## 使用方法
 
 1. **构建**：本仓库已配好 Actions。进 **Actions → Build RM AC2100 OpenWrt
-   firmware → Run workflow**，默认参数（24.10.2 + LuCI + Argon 主题 + 简体中文 + v2.17.2）直接 Run，
+   firmware → Run workflow**，默认参数（24.10.2 + LuCI + Argon 主题 + 简体中文 + v2.17.3）直接 Run，
    约 3-5 分钟出包。可调输入：
    - `openwrt_version`：OpenWrt 底包版本
    - `include_luci`：是否带 LuCI（false = 纯 CLI，省内存）
@@ -165,7 +165,7 @@
 ## 首次进系统检查清单
 
 ```
-cat /etc/campus-fix-version        # 默认应显示 2.17.2
+cat /etc/campus-fix-version        # 默认应显示 2.17.3
 /usr/libexec/campus-antidetect/ctl status          # 当前配置、运行状态和告警
 nft list chain inet fw4 campus_ttl_postrouting     # counter 在涨 = TTL 归一生效
 nft list chain inet fw4 campus_quic_block          # reject 计数记录 UDP/443 请求
@@ -310,6 +310,7 @@ files/
 | v2.17.0 | 反检测体系全面升级（纯路由器全套反检测 + 未知检测排查）：①将 5 个静态 nft 规则文件合并为可配置控制引擎 `campus-antidetect`（`/etc/config/campus-antidetect` + `/usr/libexec/campus-antidetect/ctl`），修复旧规则未排除 `br-lan` 导致的 IP-ID 跳变与内网干扰，修复 IP-ID 改写未跳过分片包的问题；②新增 WAN 出向 SYN 的 TCP Timestamp 选项剥离（对抗多设备时钟偏移检测）、显式 LAN→WAN IPv6 转发阻断、强制关闭 `flow_offloading` / `flow_offloading_hw`、QUIC `reject` 毫秒级回退、公共 DoH 域名/443 IP 拦截及 Firefox/iCloud/DDR 金丝雀；③集成路由器上游加密 DNS（`https-dns-proxy`，默认阿里 DNS + 腾讯 DNSPod，校内例外域名如 `edu.cn` 随 WAN DHCP 自动直连，代理未就绪时自动回退普通 DNS 防断网）；④新增零外部依赖 Go 透明明文 HTTP User-Agent 改写守护进程 `campus-uaproxy`（交叉编译 `linux/mipsle`，支持 Keep-Alive/chunked、非 HTTP 自动零修改透传、绕过内网与认证 IP、尊重「WiFi 仅内网」、实时统计原始多系统 UA 分布，服务未运行时绝不写入 80 重定向）；⑤新增 LuCI「网络 → 防检测与诊断」页面（兼容/平衡/严格三档一键切换、分层开关、实时规则命中计数与漏网自检），所有规则写入前自动 `nft -c` 校验并在内核不支持可选特性时安全降级。Go 单测、控制脚本单测、`mipsle` 交叉编译与 CI 规则校验已覆盖，尚待 RM2100 真机与实际校园网验证。 |
 | v2.17.1 | 修复开机死锁、DNS 回退和防火墙重载失败，完善代理健康检查、分块上传、WiFi 仅内网隔离和 LuCI 诊断，新增回归测试。 |
 | v2.17.2 | 修复默认模式下单设备即触发校园网「代理行为」封禁的问题：①默认「平衡推荐」收敛为纯网络层安全基线，将透明代理 `campus-uaproxy`（单机易暴露双 OS 协议栈）、上游 `https-dns-proxy` DoH（绕过校园 DNS）与 `tcpts_strip`（SYN 注入 10+ 连续 NOP）改为按需开启的实验项，且默认关闭时在首刷阶段即清除原厂 `https-dns-proxy` 自启与劫持钩子；②路由器自身改用 `net.ipv4.tcp_timestamps=0` 原生对齐 Windows 且不产生 NOP 填充；③取消 `ctl watch` 每 15 秒固定节拍 DoH 远程探测，改为仅在启用 DoH 时按 8～12 分钟随机抖动复核、进程退出时本地立即回退；④恢复 `campus-portal` v2.16 重写时缺失的反检测能力：替换 `CampusPortal/1.0` 为真实桌面 Chrome UA 并补齐导航/XHR/CSS/JS 浏览器头集、登录前拉取同源 `portal.do` 静态资源与 3～7 秒拟人停顿、已在线稳态走域名连通性保活不再每 90 秒戳 `3.3.3.3` 并附加 ±35% 随机抖动；LuCI 诊断页升级至 `campus-antidetect-v2.js`。 |
+| v2.17.3 | 门户在线缓存 10 分钟后重新核对会话，自动登录前复查运行时段和星期，重试间隔最长一小时。DoH 巡检逐端口核对监听进程，按开机时长调度，关闭服务失败时报告具体原因。补充六项回归测试。 |
 
 ## 源码回归验证
 

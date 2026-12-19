@@ -16,7 +16,7 @@ RPC = FILES / 'usr/share/rpcd/ucode/campus-portal'
 UCODE = os.environ.get('UCODE_BIN') or shutil.which('ucode')
 
 # Keep actual fs operations, atomic rename, locking, JSON handling and scheduler.
-# Only substitute the two interfaces unavailable on the CI host (UCI and campus HTTP).
+# Substitute UCI and network I/O. Control both clocks and delays for boundary tests.
 FAKE_UCI = """
 let cfg = {enabled:'1', username:'student', password:'fake', interval:'90', night_pause:'0'};
 function cursor() {
@@ -28,10 +28,10 @@ function cursor() {
 }
 """
 FAKE_HTTP = r"""
-let sent = 0;
+let sent = 0, submissions = 0, portal_user = null;
 let online_ok = false, online_checks = 0;
 let pause_ms = 0, pause_tick = false;
-let fake_now = null, cross_cutoff = false;
+let fake_now = null, fake_mono = 100, cross_cutoff = false;
 function test_time() { return fake_now ?? time(); }
 function clear_session() {}
 function check_online() { online_checks++; return online_ok; }
@@ -39,12 +39,16 @@ function request(url) {
     sent++;
     if (cross_cutoff)
         fake_now++;
+    if (url == 'http://3.3.3.3/' && portal_user)
+        return {status:302, location:'http://10.1.110.2/portalLogout.do?wlanuserip=1&wlanacname=ac&username=' + portal_user};
     if (url == 'http://3.3.3.3/')
         return {status:302, location:'http://10.1.110.2/portal.do?wlanuserip=1&wlanacname=ac'};
     if (index(url, 'PortalJsonAction') >= 0)
         return {status:200, body:'{"authByRas":false,"portalForm":{"wlanuserip":"1","wlanacname":"ac","mac":"a"},"serverForm":{"serverip":"2","portalVer":0},"portalconfig":{"id":1,"timestamp":2,"uuid":"3"}}'};
-    if (index(url, 'quickauth') >= 0)
+    if (index(url, 'quickauth') >= 0) {
+        submissions++;
         return {status:200, body:readfile('reply')};
+    }
     return {status:200};
 }
 """
@@ -55,7 +59,68 @@ let busy = acquire();
 tick();
 assert(sent == 0, 'overlapping login');
 busy.close();
-if (ARGV[0] == 'ban') {
+if (ARGV[0] == 'expiry') {
+    writefile('reply', '{"code":0}');
+    fake_now = 1800000000;
+    online_ok = true;
+    run('login');
+    assert(submissions == 1 && state().state == 'online', 'initial login');
+    // A reachable external host cannot confirm which account owns the session.
+    portal_user = 'other';
+    fake_now += 3600;
+    fake_mono += 599;
+    run(null);
+    assert(sent == 4 && online_checks == 1, 'wall clock jump must not expire a fresh session');
+    fake_now -= 7200;
+    fake_mono++;
+    run(null);
+    assert(sent == 5 && submissions == 1 && state().state == 'other_account',
+           'successful ping must not renew a portal confirmation');
+    portal_user = 'student';
+    run(null);
+    assert(sent == 6 && state().state == 'online', 'session confirmed again');
+    portal_user = null;
+    fake_mono += 600;
+    run(null);
+    assert(sent == 10 && submissions == 2 && state().state == 'online',
+           'expired session requires a new login even when ping succeeds');
+} else if (ARGV[0] == 'schedule') {
+    writefile('reply', '{"code":0}');
+    cfg.active_start = '08:00';
+    cfg.active_end = '22:00';
+    let end = timelocal({year:2026, mon:12, mday:21, hour:22, min:0});
+    fake_now = end - 1;
+    pause_tick = true;
+    let delay = run(null);
+    assert(sent == 3 && submissions == 0 && state().state == 'scheduled' && delay == 30,
+           'form delay crossed active_end');
+    run('login');
+    assert(submissions == 1 && state().state == 'online', 'explicit login outside schedule');
+    cfg.active_start = '20:00';
+    cfg.active_end = '06:00';
+    cfg.day_1 = '1';
+    fake_now = end + 7200 - 1;
+    run('apply');
+    assert(submissions == 1 && state().state == 'scheduled', 'midnight crossed into an excluded weekday');
+    // A response arriving at the cutoff must stop the next request, even before a pause.
+    fake_now = end - 2;
+    cfg.active_end = '22:00';
+    cross_cutoff = true;
+    let before = sent;
+    run(null);
+    assert(sent == before + 2 && state().state == 'scheduled', 'HTTP request crossed active_end');
+} else if (ARGV[0] == 'retry') {
+    cfg.interval = '3000';
+    writefile('reply', '{}');
+    let delay = run(null);
+    assert(state().state == 'bad_reply' && retry == 3000 && delay >= 1950 && delay <= 3600,
+           'first retry bounded after jitter');
+    delay = run(null);
+    assert(retry == 3600 && delay >= 2340 && delay <= 3600, 'doubled retry bounded after jitter');
+    writefile('reply', '{"code":0}');
+    run(null);
+    assert(retry == 0 && state().state == 'online', 'success clears backoff');
+} else if (ARGV[0] == 'ban') {
     writefile('reply', '{"code":"-1","message":"禁用认证30分钟"}');
     tick();
     assert(sent == 4 && state().state == 'cooldown', 'ban not recognized');
@@ -132,7 +197,6 @@ if (ARGV[0] == 'ban') {
     assert(online_checks == 2 && sent == 34 && state().state == 'online' && pause_ms >= 3000, 'offline triggers full re-login');
     // Pause crossing night cutoff must abort before quickauth.do
     cfg.extra_holidays = '';
-    online_known = false;
     fake_now = cutoff - 2;
     pause_tick = true;
     let before_abort = sent;
@@ -185,10 +249,17 @@ def stage(base):
     (base / 'control.uc').write_text(control, encoding='utf-8', newline='\n')
     worker = (MODULE / 'worker.uc').read_text(encoding='utf-8').split('while (true) {')[0]
     worker = re.sub(r'\btime\(\)', 'test_time()', worker)
+    worker = worker.replace('localtime()', 'localtime(test_time())').replace('clock(true)[0]', 'fake_mono')
     worker = worker.replace("import { cursor } from 'uci';", FAKE_UCI)
     worker = worker.replace("import { clear_session, request, check_online } from './http.uc';", FAKE_HTTP)
-    worker = worker.replace("function wait_ms(ms) {\n\tsleep(ms);\n}",
-                            "function wait_ms(ms) {\n\tpause_ms += ms;\n\tif (pause_tick && fake_now != null) fake_now++;\n}")
+    worker = worker.replace("function wait_ms(ms) {\n\tsleep(ms);\n}", """
+function wait_ms(ms) {
+    let before = int(pause_ms / 1000);
+    pause_ms += ms;
+    if (pause_tick && fake_now != null)
+        fake_now += int(pause_ms / 1000) - before;
+}
+""")
     assert "sleep(ms);" not in worker
     (base / 'worker.uc').write_text(worker + WORKER_TEST, encoding='utf-8', newline='\n')
     # Exercise the actual curl configuration writer without opening a connection.
@@ -242,8 +313,10 @@ class CampusPortal(unittest.TestCase):
     def test_worker_and_rpc(self):
         with tempfile.TemporaryDirectory() as tmp:
             stage(Path(tmp))
-            for cmd in (['transport.uc'], ['worker.uc', 'ban'], ['worker.uc', 'restart'], ['check.uc']):
-                subprocess.run([UCODE, *cmd], check=True, cwd=tmp, timeout=10)
+            for cmd in (['transport.uc'], ['worker.uc', 'expiry'], ['worker.uc', 'schedule'],
+                        ['worker.uc', 'retry'], ['worker.uc', 'ban'], ['worker.uc', 'restart'], ['check.uc']):
+                with self.subTest(command=cmd):
+                    subprocess.run([UCODE, *cmd], check=True, cwd=tmp, timeout=10)
 
     def test_overlay(self):
         self.assertFalse((FILES / 'etc/uci-defaults/93-campus-auth').exists())

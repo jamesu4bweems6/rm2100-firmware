@@ -4,6 +4,7 @@ import { open, readfile, writefile, rename, unlink } from 'fs';
 
 const DIR = '/var/run/campus-portal';
 const DEADLINE = '/etc/campus-auth.banuntil';
+const MAX_INTERVAL = 3600;
 
 // Serialize settings, explicit actions and scheduled requests across rpcd and
 // the worker. A process exit releases the kernel lock, including after a crash.
@@ -35,7 +36,7 @@ function deadline() {
 
 function interval(value) {
 	return match(value || '', /^[0-9]{2,4}$/) && int(value, 10) >= 30 &&
-		int(value, 10) <= 3600 ? int(value, 10) : 90;
+		int(value, 10) <= MAX_INTERVAL ? int(value, 10) : 90;
 }
 
 function random_int() {
@@ -69,6 +70,8 @@ function jitter(base, seed) {
 		span = 1;
 	let delta = rand_range(0, span * 2, seed) - span;
 	let out = n + delta;
+	if (out > MAX_INTERVAL)
+		return MAX_INTERVAL;
 	return out >= 15 ? out : 15;
 }
 
@@ -166,5 +169,5 @@ function active(cfg, now) {
 	return start < end ? hm >= start && hm < end : hm >= start || hm < end;
 }
 
-export { DIR, DEADLINE, acquire, save_file, deadline, interval, jitter, rand_range,
+export { DIR, DEADLINE, MAX_INTERVAL, acquire, save_file, deadline, interval, jitter, rand_range,
 	valid_time, active, normalize_holidays, resume_time, night_until };

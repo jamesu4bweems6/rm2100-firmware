@@ -31,6 +31,7 @@ DOH_INIT=${CAMPUS_AD_DOH_INIT:-/etc/init.d/https-dns-proxy}
 DNSMASQ_INIT=${CAMPUS_AD_DNSMASQ_INIT:-/etc/init.d/dnsmasq}
 FIREWALL_INIT=${CAMPUS_AD_FIREWALL_INIT:-/etc/init.d/firewall}
 RUN_DIR=${CAMPUS_AD_RUN_DIR:-/var/run/campus-antidetect}
+UPTIME_FILE=${CAMPUS_AD_UPTIME:-/proc/uptime}
 WAIT_LOOPS=${CAMPUS_AD_WAIT_LOOPS:-10}
 LEASES_FILE=${CAMPUS_AD_LEASES:-/tmp/dhcp.leases}
 PORTAL_STATUS=${CAMPUS_AD_PORTAL_STATUS:-/var/run/campus-portal/status}
@@ -730,16 +731,42 @@ UCI
 	uci -q commit https-dns-proxy
 }
 
-# 仅将确实能解析 A 记录的本地端口交给 dnsmasq。两路探测共用 2 秒超时。
-working_dns_ports() {
-	[ -x "$UAPROXY_BIN" ] && doh_running || return 1
-	targets=5053
-	[ "$UPSTREAM_DOH_PROVIDER" = cn ] && targets=5053,5054
-	ports=$("$UAPROXY_BIN" -check-dns "$targets" 2>/dev/null) || return 1
-	case "$targets:$ports" in
-		5053:5053|5053,5054:5053|5053,5054:5054|5053,5054:"5053 5054") printf '%s' "$ports" ;;
+# 每个上游都有独立的进程。只接受由代理进程持有的本地 UDP 监听端口。
+doh_listeners() {
+	doh_pids=$(pidof https-dns-proxy 2>/dev/null) || return 1
+	netstat -lnup 2>/dev/null | awk -v pids=" $doh_pids " -v provider="$UPSTREAM_DOH_PROVIDER" '
+		$1 == "udp" && $4 ~ /^127\.0\.0\.1:505[34]$/ {
+			split($NF, owner, "/")
+			if (owner[1] ~ /^[0-9]+$/ && index(pids, " " owner[1] " ")) bound[$4] = 1
+		}
+		END {
+			if (bound["127.0.0.1:5053"]) ports = "5053"
+			if (provider == "cn" && bound["127.0.0.1:5054"]) ports = (ports ? ports "," : "") "5054"
+			if (!ports) exit 1
+			print ports
+		}'
+}
+
+# 探测结果和上次交给 dnsmasq 的端口都必须是当前监听端口的非空子集。
+valid_dns_ports() {
+	case "$1:$2" in
+		5053:5053|5054:5054|5053,5054:5053|5053,5054:5054|5053,5054:"5053 5054") return 0 ;;
 		*) return 1 ;;
 	esac
+}
+
+ready_dns_listening() {
+	[ -s "$RUN_DIR/doh.ready" ] && read -r ready_ports < "$RUN_DIR/doh.ready" || return 1
+	listeners=$(doh_listeners) || return 1
+	valid_dns_ports "$listeners" "$ready_ports"
+}
+
+# 仅将确实能解析 A 记录的本地端口交给 dnsmasq。两路探测共用 2 秒超时。
+working_dns_ports() {
+	[ -x "$UAPROXY_BIN" ] || return 1
+	targets=$(doh_listeners) || return 1
+	ports=$("$UAPROXY_BIN" -check-dns "$targets" 2>/dev/null) || return 1
+	valid_dns_ports "$targets" "$ports" && printf '%s' "$ports"
 }
 
 dns_option() {
@@ -851,7 +878,7 @@ apply_dns() (
 		if [ "$is_boot" = 0 ]; then
 			"$DOH_INIT" restart >/dev/null 2>&1
 			i=0
-			while [ "$i" -lt "$WAIT_LOOPS" ] && ! doh_running; do
+			while [ "$i" -lt "$WAIT_LOOPS" ] && ! doh_listeners >/dev/null; do
 				sleep 1
 				i=$((i + 1))
 			done
@@ -865,15 +892,27 @@ apply_dns() (
 	elif [ -x "$DOH_INIT" ]; then
 		# 首刷时 OpenWrt 打包的 https-dns-proxy 默认启用且带自动劫持 dnsmasq 钩子；
 		# 关闭上游 DoH 时即使用 --boot 也必须先清除其默认劫持并禁用自启。
-		uci -q batch <<'UCI' >/dev/null 2>&1 && uci -q commit https-dns-proxy >/dev/null 2>&1
-set https-dns-proxy.config=main
-set https-dns-proxy.config.dnsmasq_config_update='-'
-set https-dns-proxy.config.force_dns='0'
-UCI
-		if [ "$is_boot" = 0 ]; then
-			"$DOH_INIT" stop >/dev/null 2>&1
+		failed=0
+		if ! uci -q set https-dns-proxy.config=main ||
+		   ! uci -q set https-dns-proxy.config.dnsmasq_config_update='-' ||
+		   ! uci -q set https-dns-proxy.config.force_dns='0'; then
+			warn_add "关闭上游 DoH 失败，无法写入 https-dns-proxy 配置"
+			failed=3
+		elif ! uci -q commit https-dns-proxy; then
+			warn_add "关闭上游 DoH 失败，无法提交 https-dns-proxy 配置"
+			failed=3
 		fi
-		"$DOH_INIT" disable >/dev/null 2>&1
+		# 即使配置或停止服务失败，也要尽力禁用下次自启。
+		if [ "$is_boot" = 0 ] && ! "$DOH_INIT" stop >/dev/null 2>&1; then
+			warn_add "关闭上游 DoH 失败，无法停止 https-dns-proxy"
+			failed=3
+		fi
+		if ! "$DOH_INIT" disable >/dev/null 2>&1; then
+			warn_add "关闭上游 DoH 失败，https-dns-proxy 禁用自启未成功"
+			failed=3
+		fi
+		[ "$failed" = 0 ] || return "$failed"
+		warn_resolved "关闭上游 DoH 失败"
 	fi
 	return 0
 )
@@ -987,23 +1026,25 @@ check_health() {
 	if [ -f "$RUN_DIR/dns.pending" ]; then
 		refresh_dns_bypass || result=$?
 	elif [ "$ENABLED" = 1 ] && [ "$UPSTREAM_DOH" = 1 ]; then
-		# 代理进程已退出时立即回退普通 WAN DNS，无需等待远程探测周期。
-		if [ -s "$RUN_DIR/doh.ready" ] && ! doh_running; then
-			refresh_dns_bypass || result=$?
-		elif [ "$skip_dns_probe" != 1 ]; then
+		# 任一在用监听消失时，立即验证剩余上游。没有可用监听时直接回退。
+		if [ "$skip_dns_probe" != 1 ] || { [ -s "$RUN_DIR/doh.ready" ] && ! ready_dns_listening; }; then
 			refresh_dns_bypass || result=$?
 		fi
 	fi
 	return "$result"
 }
 
-watch_jitter() {
-	base=$1
-	span=$2
-	now=$(date +%s 2>/dev/null)
-	case "$now" in ''|*[!0-9]*) now=0 ;; esac
+watch_next_probe() {
+	now=$1
+	if [ -s "$RUN_DIR/doh.ready" ]; then
+		base=480
+		span=240
+	else
+		base=45
+		span=30
+	fi
 	off=$(( ($$ * 7 + now * 13) % (span + 1) ))
-	printf '%s' $((base + off))
+	printf '%s' $((now + base + off))
 }
 
 apply_profile() {
@@ -1250,7 +1291,7 @@ status_json() {
 	ua_run=0; uaproxy_running && ua_run=1
 	doh_inst=0; [ -x "$DOH_INIT" ] && doh_inst=1
 	doh_run=0; doh_running && doh_run=1
-	doh_healthy=0; [ "$doh_run" = 1 ] && [ -s "$RUN_DIR/doh.ready" ] && doh_healthy=1
+	doh_healthy=0; [ "$doh_run" = 1 ] && ready_dns_listening && doh_healthy=1
 	dns_pending=0; [ -f "$RUN_DIR/dns.pending" ] && dns_pending=1
 	fw_pending=0; [ -f "$RUN_DIR/fw.pending" ] && fw_pending=1
 
@@ -1389,29 +1430,23 @@ case "$cmd" in
 		;;
 	watch)
 		with_lock apply_all || log "初始应用失败，请查看诊断提示"
+		now=0
 		next_doh_probe=0
 		while sleep 15; do
-			now=$(date +%s 2>/dev/null)
-			case "$now" in ''|*[!0-9]*) now=0 ;; esac
-			if [ "$next_doh_probe" = 0 ]; then
-				if [ -s "$RUN_DIR/doh.ready" ]; then
-					next_doh_probe=$((now + $(watch_jitter 480 240)))
-				else
-					next_doh_probe=$((now + $(watch_jitter 45 30)))
-				fi
+			# 使用开机秒数，避免 NTP 校时改变截止时间。读取失败时按已睡眠的时间推进。
+			now=$((now + 15))
+			if read -r up idle 2>/dev/null < "$UPTIME_FILE"; then
+				case "${up%%.*}" in ''|*[!0-9]*) ;; *) now=${up%%.*} ;; esac
 			fi
 			skip_arg='--skip-dns-probe'
-			[ "$now" -ge "$next_doh_probe" ] && skip_arg=''
+			if [ "$next_doh_probe" -gt 0 ] && [ "$now" -ge "$next_doh_probe" ]; then
+				skip_arg=''
+				next_doh_probe=0
+			fi
 			with_lock check_health $skip_arg || log "运行状态同步失败，请查看诊断提示"
-			if [ -z "$skip_arg" ]; then
-				if [ -s "$RUN_DIR/doh.ready" ]; then
-					next_doh_probe=$((now + $(watch_jitter 480 240)))
-				else
-					next_doh_probe=$((now + $(watch_jitter 45 30)))
-				fi
-			elif [ ! -s "$RUN_DIR/doh.ready" ] && [ $((next_doh_probe - now)) -gt 90 ]; then
-				# 进程崩溃刚触发回退时，缩短下次恢复探测间隔。
-				next_doh_probe=$((now + $(watch_jitter 45 30)))
+			if [ "$next_doh_probe" = 0 ] ||
+			   { [ ! -s "$RUN_DIR/doh.ready" ] && [ $((next_doh_probe - now)) -gt 90 ]; }; then
+				next_doh_probe=$(watch_next_probe "$now")
 			fi
 		done
 		;;

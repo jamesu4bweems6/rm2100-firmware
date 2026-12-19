@@ -2,16 +2,17 @@
 
 import { readfile, unlink, stat } from 'fs';
 import { cursor } from 'uci';
-import { DIR, DEADLINE, acquire, save_file, deadline, interval, jitter, rand_range,
+import { DIR, DEADLINE, MAX_INTERVAL, acquire, save_file, deadline, interval, jitter, rand_range,
 	active, night_until, resume_time } from './control.uc';
 import { authenticate } from './portal.uc';
 import { clear_session, request, check_online } from './http.uc';
 
 const JOB = DIR + '/job';
 const HOLD = DIR + '/hold';
+const SESSION_TTL = 10 * 60;
 let retry = 0, next = 0, until = deadline();
 let held = !!stat(HOLD);
-let online_known = false;
+let online_until = 0;
 
 function wait_ms(ms) {
 	sleep(ms);
@@ -36,12 +37,19 @@ function record(info) {
 	save_file(DIR + '/status', sprintf('%J', info));
 }
 
-function pause_night(cfg, end) {
+// Return the local recheck delay, or zero while automatic requests are allowed.
+function schedule_pause(cfg) {
+	let now = time(), end = night_until(cfg, now);
+	if (!end && active(cfg, localtime(now)))
+		return 0;
 	retry = 0;
-	online_known = false;
+	if (!end) {
+		record({ state: 'scheduled' });
+		return 30;
+	}
 	record({ state: 'night_pause', until: end, resume: resume_time(cfg) });
 	// Re-evaluate locally after a time correction without sending a probe.
-	let left = end - time();
+	let left = end - now;
 	return left > 30 ? 30 : (left > 0 ? left : 1);
 }
 
@@ -49,15 +57,24 @@ function run(job) {
 	let cfg = cursor().get_all('campusauth', 'login') || {};
 	let delay = interval(cfg.interval);
 	let automatic = !job || job == 'apply';
+	let paused = 0;
+	function allowed() {
+		if (automatic && !paused)
+			paused = schedule_pause(cfg);
+		return !paused;
+	}
+
+	// Only a portal response may extend the deadline. Invalidate on all other
+	// outcomes, including a skipped cycle, a changed account or a failed request.
+	let cached_until = online_until;
+	online_until = 0;
 	if (job == 'apply' || job == 'login') {
 		held = false;
-		online_known = false;
 		unlink(HOLD);
 		retry = 0;
 	}
 
 	if (until > time()) {
-		online_known = false;
 		record({ state: 'cooldown', until: until });
 		return 30;
 	}
@@ -71,68 +88,50 @@ function run(job) {
 		if (held)
 			return 60;
 		if (cfg.enabled != '1') {
-			online_known = false;
 			record({ state: 'disabled' });
 			return 0;
 		}
-		let end = night_until(cfg, time());
-		if (end)
-			return pause_night(cfg, end);
-		if (!active(cfg, localtime())) {
-			online_known = false;
-			record({ state: 'scheduled' });
-			return 30;
-		}
+		if (!allowed())
+			return paused;
 		if (!cfg.username || !cfg.password) {
-			online_known = false;
 			record({ state: 'missing' });
 			return jitter(delay);
 		}
-		// Steady-state fast path: while already known online, automatic checks
-		// verify reachability via DNS+ICMP instead of polling 3.3.3.3 every cycle.
-		if (!job && online_known) {
-			if (check_online()) {
+		if (!job && clock(true)[0] < cached_until && check_online()) {
+			if (!allowed())
+				return paused;
+			if (clock(true)[0] < cached_until) {
+				online_until = cached_until;
 				retry = 0;
 				record({ state: 'online' });
 				return schedule_delay(cfg, jitter(delay));
 			}
-			online_known = false;
 		}
 	}
 
 	let action = automatic ? 'login' : job;
 	record({ state: 'checking' });
 	clear_session();
-	// A request started just before 23:30 may finish after the cutoff.
-	let paused = 0;
+	// A request or a pause can cross a night, time-of-day or weekday boundary.
 	let info = authenticate(action, cfg, function(url, ref, mode, post) {
-		if (automatic)
-			paused = night_until(cfg, time());
-		return paused ? null : request(url, ref, mode, post);
+		return allowed() ? request(url, ref, mode, post) : null;
 	}, function(min_ms, max_ms) {
 		let left = rand_range(min_ms, max_ms);
 		while (left > 0) {
-			if (automatic) {
-				paused = night_until(cfg, time());
-				if (paused)
-					return false;
-			}
+			if (!allowed())
+				return false;
 			let step = left > 500 ? 500 : left;
 			wait_ms(step);
 			left -= step;
 		}
-		if (automatic) {
-			paused = night_until(cfg, time());
-			if (paused)
-				return false;
-		}
-		return true;
+		return allowed();
 	});
 	clear_session();
 	if (paused)
-		return pause_night(cfg, paused);
+		return paused;
 
-	online_known = info.state == 'online';
+	if (info.state == 'online')
+		online_until = clock(true)[0] + SESSION_TTL;
 	if (info.state == 'cooldown') {
 		until = time() + info.wait;
 		info.until = until;
@@ -149,8 +148,8 @@ function run(job) {
 	}
 	else if (match(info.state, /^(unreachable|page_failed|bad_config|bad_reply|unexpected|maintenance|not_desktop)$/)) {
 		retry = retry ? retry * 2 : delay;
-		if (retry > 3600)
-			retry = 3600;
+		if (retry > MAX_INTERVAL)
+			retry = MAX_INTERVAL;
 		delay = retry;
 	}
 	else {

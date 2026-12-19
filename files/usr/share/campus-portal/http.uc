@@ -63,9 +63,8 @@ function request(url, ref, mode, post) {
 		body: readfile(DIR + '/body', 262144) || '' };
 }
 
-// Steady-state connectivity check: avoids polling http://3.3.3.3/ while online.
-// On this campus network both unauthenticated and nightly-maintenance states
-// block DNS resolution, so resolving + pinging a domain confirms online state.
+// DNS and ICMP only check connectivity. The worker periodically asks the
+// portal to confirm the session and account even when this succeeds.
 function check_online() {
 	let pipe = popen('exec ping -c 1 -W 4 qq.com >/dev/null 2>&1', 'r');
 	return pipe ? pipe.close() === 0 : false;

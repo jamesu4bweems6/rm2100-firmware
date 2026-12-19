@@ -35,6 +35,9 @@ STUBS = r'''
 uci_set_one() {
 	k=${1%%=*}
 	v=${1#*=}
+	if [ "$k" = https-dns-proxy.config.dnsmasq_config_update ] && [ -f "$STATE/doh_set_fail" ]; then
+		return 1
+	fi
 	case "$v" in "'"*"'") v=${v#\'}; v=${v%\'} ;; esac
 	awk -v k="$k" -v v="$v" 'BEGIN{found=0}
 		index($0, k "=") == 1 { print k "=" v; found=1; next }
@@ -84,6 +87,9 @@ uci() {
 			uci_set_one "$1.@$2[$idx]=$2"
 			;;
 		commit)
+			if [ "$1" = https-dns-proxy ] && [ -f "$STATE/doh_commit_fail" ]; then
+				return 1
+			fi
 			if [ "$1" = dhcp ] && [ -f "$STATE/dhcp_commit_fail_once" ]; then
 				rm -f "$STATE/dhcp_commit_fail_once"
 				return 1
@@ -101,7 +107,7 @@ uci() {
 				op=${line%% *}
 				rest=${line#* }
 				case "$op" in
-					set) uci_set_one "$rest" ;;
+					set) uci_set_one "$rest" || return 1 ;;
 					delete) uci_del_one "$rest" ;;
 					add)
 						p=${rest%% *}; t=${rest#* }
@@ -143,11 +149,23 @@ dnsmasq() {
 pidof() {
 	case "$1" in
 		campus-uaproxy) [ -f "$STATE/ua_running" ] && echo 12345 ;;
-		https-dns-proxy) [ -f "$STATE/doh_running" ] ;;
+		https-dns-proxy) [ -f "$STATE/doh_running" ] && echo "12401 12402" ;;
 		*) return 1 ;;
 	esac
 }
 netstat() {
+	if [ "$1" = -lnup ]; then
+		[ -f "$STATE/doh_running" ] || return 0
+		listeners='5053 5054'
+		[ ! -f "$STATE/listeners" ] || listeners=$(cat "$STATE/listeners")
+		for port in $listeners; do
+			pid=12401
+			[ "$port" = 5054 ] && pid=12402
+			[ ! -f "$STATE/wrong_doh_owner" ] || pid=124
+			echo "udp 0 0 127.0.0.1:$port 0.0.0.0:* $pid/https-dns-proxy"
+		done
+		return 0
+	fi
 	[ -f "$STATE/ua_running" ] && [ ! -f "$STATE/no_listener" ] || return 0
 	pid=12345
 	[ ! -f "$STATE/wrong_listener" ] || pid=1234
@@ -169,6 +187,16 @@ flock() {
 	export TEST_LOCKED=1
 }
 sleep() { :; }
+if [ -f "$STATE/watch-times" ]; then
+	exec 8< "$STATE/watch-times"
+	sleep() {
+		[ "$1" = 15 ] || return 0
+		read -r up wall <&8 || return 1
+		echo "$up 0.00" > "$STATE/uptime"
+		echo "tick $up" >> "$STATE/calls"
+	}
+	date() { echo "$wall"; }
+fi
 '''
 
 
@@ -241,6 +269,7 @@ class FakeRouter:
         self.doh_init.write_text(
             '#!/bin/sh\n'
             'echo "doh-init $*" >> "$STATE/calls"\n'
+            '[ ! -f "$STATE/doh_${1}_fail" ] || exit 1\n'
             'case "$1" in\n'
             '  start|restart) [ -f "$STATE/doh_start_fail" ] || : > "$STATE/doh_running" ;;\n'
             '  stop) rm -f "$STATE/doh_running" ;;\n'
@@ -314,6 +343,7 @@ class FakeRouter:
             CAMPUS_AD_DNSMASQ_INIT=self.dnsmasq_init.as_posix(),
             CAMPUS_AD_FIREWALL_INIT=self.firewall_init.as_posix(),
             CAMPUS_AD_RUN_DIR=self.runtime.as_posix(),
+            CAMPUS_AD_UPTIME=(self.dir / 'uptime').as_posix(),
             CAMPUS_AD_WAIT_LOOPS='1',
             CAMPUS_AD_LEASES=self.leases.as_posix(),
             CAMPUS_AD_PORTAL_STATUS=self.portal.as_posix(),
@@ -377,6 +407,24 @@ class AntidetectCtlTests(unittest.TestCase):
         self.assertNotIn('campus_uaproxy_redirect', r.nft.read_text(encoding='utf-8'))
         self.assertNotIn('campus_tcpts_strip', r.nft.read_text(encoding='utf-8'))
         self.assertFalse(any(c.startswith('probe ') for c in r.calls()), '默认档稳态巡检不应发外部 DoH 探测')
+
+    def test_doh_shutdown_errors_reach_caller_and_do_not_skip_disable(self):
+        r = self.r
+        for step, message in [('set', '写入'), ('commit', '提交'), ('disable', '禁用自启'), ('stop', '停止')]:
+            with self.subTest(step=step):
+                r.reset_calls()
+                fault = r.dir / f'doh_{step}_fail'
+                fault.touch()
+                args = ['apply', '--boot'] if step != 'stop' else ['apply-dns']
+                res = r.run(*args)
+                fault.unlink()
+                self.assertEqual(res.returncode, 3, res.stderr.decode())
+                self.assertIn('doh-init disable', r.calls())
+                self.assertEqual('doh-init stop' in r.calls(), step == 'stop')
+                self.assertIn(message, r.warn.read_text(encoding='utf-8'))
+                self.assertEqual(r.uci()['dhcp.@dnsmasq[0].noresolv'], '0')
+        self.assertEqual(r.run('apply-dns').returncode, 0)
+        self.assertFalse(r.warn.exists() and r.warn.read_text(encoding='utf-8').strip())
 
     def test_uaproxy_redirect_respects_wifi_lanonly_and_bypass_sets(self):
         self.r.set_uci('campus-antidetect.main.ua_rewrite', '1')
@@ -542,6 +590,57 @@ class AntidetectCtlTests(unittest.TestCase):
         self.assertEqual(r.run('check-health', '--skip-dns-probe').returncode, 0)
         self.assertEqual(r.uci()['dhcp.@dnsmasq[0].noresolv'], '0')
         self.assertFalse((r.runtime / 'doh.ready').exists())
+
+    def test_fast_check_revalidates_each_active_doh_listener(self):
+        r = self.r
+        r.set_uci('campus-antidetect.main.upstream_doh', '1')
+        r.set_uci('campus-antidetect.main.upstream_doh_provider', 'cn')
+        healthy = r.dir / 'healthy'
+        listeners = r.dir / 'listeners'
+        ready = r.runtime / 'doh.ready'
+        healthy.write_bytes(b'5054\n')
+        self.assertEqual(r.run('apply-dns').returncode, 0)
+        self.assertEqual(ready.read_text().strip(), '5054')
+        r.reset_calls()
+        self.assertEqual(r.run('check-health', '--skip-dns-probe').returncode, 0)
+        self.assertFalse(any(c.startswith('probe ') for c in r.calls()))
+        # 5054 disappears, while 5053 is still running and has recovered.
+        listeners.write_bytes(b'5053\n')
+        healthy.unlink()
+        self.assertFalse(json.loads(r.run('status').stdout)['runtime']['doh_healthy'])
+        self.assertEqual(r.run('check-health', '--skip-dns-probe').returncode, 0)
+        self.assertIn('probe 5053', r.calls())
+        self.assertEqual(ready.read_text().strip(), '5053')
+        live = (r.dir / 'live.conf').read_text(encoding='utf-8')
+        self.assertIn('server=127.0.0.1#5053', live)
+        self.assertNotIn('#5054', live)
+        # Both were active, then one disappeared. Keep only the surviving listener.
+        listeners.unlink()
+        self.assertEqual(r.run('check-health').returncode, 0)
+        self.assertEqual(ready.read_text().strip(), '5053 5054')
+        listeners.write_bytes(b'5054\n')
+        self.assertEqual(r.run('check-health', '--skip-dns-probe').returncode, 0)
+        self.assertEqual(ready.read_text().strip(), '5054')
+        # An unrelated process bound to the same port must not receive DNS queries.
+        (r.dir / 'wrong_doh_owner').touch()
+        r.reset_calls()
+        self.assertEqual(r.run('check-health', '--skip-dns-probe').returncode, 0)
+        self.assertFalse(any(c.startswith('probe ') for c in r.calls()))
+        self.assertFalse(ready.exists())
+        self.assertEqual(r.uci()['dhcp.@dnsmasq[0].noresolv'], '0')
+        self.assertNotIn('server=127.', (r.dir / 'live.conf').read_text(encoding='utf-8'))
+
+    def test_watch_uses_uptime_across_wall_clock_changes(self):
+        r = self.r
+        r.set_uci('campus-antidetect.main.upstream_doh', '1')
+        # Each simulated wake provides uptime and wall time. Cross the longest
+        # possible interval after a rollback, then jump the wall clock forward.
+        (r.dir / 'watch-times').write_bytes(
+            b'100.85 1800000000\n115.01 1799996415\n835.02 1799997135\n850.18 1800009000\n')
+        res = r.run('watch')
+        self.assertEqual(res.returncode, 0, res.stderr.decode())
+        self.assertEqual([c for c in r.calls() if c.startswith(('tick ', 'probe '))],
+                         ['probe 5053', 'tick 100.85', 'tick 115.01', 'tick 835.02', 'probe 5053', 'tick 850.18'])
 
     def test_runtime_ua_listener_and_cold_boot_cleanup(self):
         r = self.r
