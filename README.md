@@ -3,7 +3,7 @@
 红米 RM AC2100（MediaTek MT7621A，128MB RAM / 16MB flash）专用 OpenWrt 固件，
 内置**校园网多设备检测规避**套件，通过 GitHub Actions 云端构建，本机无需 Linux 环境。
 
-**当前固件版本：v2.16.1**（刷入后 `cat /etc/campus-fix-version` 查询；LuCI 页脚也显示 `campus-fix vX.Y.Z`）
+**当前固件版本：v2.16.2**（刷入后 `cat /etc/campus-fix-version` 查询；LuCI 页脚也显示 `campus-fix vX.Y.Z`）
 
 **内网文件互传「邻传」**：连在这台路由器上的手机、电脑用浏览器打开 `http://路由器LAN地址:8080/`（默认 [192.168.1.1:8080](http://192.168.1.1:8080/)）就能互相看到，直接发文件和文字，不用装应用、不用登录后台、不经过外网。详见下方「内网文件互传」一节和 [使用、安装与验证说明](docs/lan-transfer.md)。
 
@@ -67,6 +67,8 @@
 
 ### 校园网认证（LuCI「网络 → 校园网认证」）
 
+从 v2.16.2 起，手动和自动登录均请求电脑端门户。如原会话仍显示手机，升级后需下线再登录，期间会短暂断网。
+
 点 **仅检测** 确认当前连接，填写学号和密码后点 **保存并登录**。启用自动认证后默认每 90 秒检测一次。可设置运行星期和跨午夜时段。手动下线成功或密码被拒时暂停自动重试，重新保存或登录后恢复。
 
 默认在次日为普通周一至周五时，于 23:30 暂停自动认证，次日 06:30 恢复检测。周五、周六和放假前一晚照常运行。可在 LuCI 调整恢复时间、补充校历假期，详见[夜间断网规则](docs/campus-portal.md#夜间断网规则)。
@@ -126,7 +128,7 @@
 ## 使用方法
 
 1. **构建**：本仓库已配好 Actions。进 **Actions → Build RM AC2100 OpenWrt
-   firmware → Run workflow**，默认参数（24.10.2 + LuCI + Argon 主题 + 简体中文 + v2.16.1）直接 Run，
+   firmware → Run workflow**，默认参数（24.10.2 + LuCI + Argon 主题 + 简体中文 + v2.16.2）直接 Run，
    约 3-5 分钟出包。可调输入：
    - `openwrt_version`：OpenWrt 底包版本
    - `include_luci`：是否带 LuCI（false = 纯 CLI，省内存）
@@ -158,7 +160,7 @@
 ## 首次进系统检查清单
 
 ```
-cat /etc/campus-fix-version        # 应显示 2.16.1
+cat /etc/campus-fix-version        # 应显示 2.16.2
 nft list chain inet fw4 campus_ttl_postrouting     # counter 在涨 = TTL 归一生效
 nft list chain inet fw4 campus_quic_block          # drop 在涨 = 有客户端试图 QUIC
 nft list chain inet fw4 campus_leak_block          # 发现协议封锁生效
@@ -220,7 +222,7 @@ files/
 ├── etc/config/campusauth            # 本机凭据与运行计划
 ├── usr/share/campus-portal/         # 门户协议、HTTP 会话与调度
 ├── usr/share/rpcd/ucode/campus-portal  # 设置与异步操作
-├── www/luci-static/resources/view/campus-portal-v2.js  # 校园网认证页
+├── www/luci-static/resources/view/campus-portal-v3.js  # 校园网认证页
 ├── etc/init.d/lan-transfer          # 邻传：常驻 HTTP（仅 LAN IPv4）+ 测速 + 内网 STUN；缺少 socket 时回退 CGI
 ├── etc/config/lan-transfer          # 邻传开关与端口
 ├── usr/share/lan-transfer/          # 页面（www/）、共享 API（api.uc）、HTTP（transfer.uc）、STUN（stun.uc）
@@ -302,6 +304,7 @@ files/
 | v2.15.1 | 远程开机：修复 App / 网页发出开机指令后立即显示「已开机」（那只是指令本身的 on）。路由器收到指令后立即探测、宽限期由 3 分钟缩短为约 20 秒，宽限期结束总会带新时间戳重写真实状态；App 1.0.2 与网页按服务器时间区分「指令」与「路由器确认」，显示「开机中…」直到确认，3 分钟无响应给出网卡排查提示。唤醒脚本每次发 3 轮广播 + 直发 MAC 的魔术包。文档补充「路由器发了唤醒包、电脑没开」的排查（链路状态判断、MAC 被改、网卡高级属性）。LuCI 视图改名 `remote-wol-v4.js`。 |
 | v2.16.0 | 重写校园网认证。手动与自动登录共用一个后台，支持 3.3.3.3 的 HTTP 与页面跳转、在线账号核对、按计划重连和单独安装。 |
 | v2.16.1 | 增加校园网夜间暂停规则，按次日判断周末和节假日，支持校历补充日期和自定义恢复时间。 |
+| v2.16.2 | 修复默认请求被分配到手机门户的问题。登录前检查电脑模板，保留已有会话的下线功能。 |
 
 ## 源码回归验证
 

@@ -27,6 +27,7 @@ var states = {
 	unexpected: '未识别到学校的登录页，未发送密码',
 	page_failed: '无法打开学校的登录页',
 	bad_config: '门户参数缺失或会话已变更，未发送密码',
+	not_desktop: '学校未返回电脑版登录页，未提交密码',
 	interactive: '门户需要额外验证，请在浏览器中登录',
 	binding: '请在学校登录页完成设备绑定',
 	cooldown: '认证服务器限制重试',

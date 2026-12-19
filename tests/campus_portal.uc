@@ -15,7 +15,7 @@ const info = {
 	local: { uuid: 'decoy' },
 	portalForm: { wlanuserip: '10.0.0.7', wlanacname: 'Lab+AC', mac: '00:11:22:33:44:55', vlan: '7' },
 	serverForm: { serverip: '10.1.110.3', portalVer: 1 },
-	portalconfig: { timestamp: 123456, uuid: 'real/u', id: 9, listpasscode: '0' }
+	portalconfig: { timestamp: 123456, uuid: 'real/u', id: 9, tname: 'zhongshanlg-pc', listpasscode: '0' }
 };
 let calls, count = 0;
 
@@ -57,6 +57,18 @@ for (let field in ['userid=test', 'passwd=a%27%26%2B%20%25%3F%23%E6%B5%8B', 'wla
 	'mac=00%3A11%3A22%3A33%3A44%3A55', 'version=1', 'portalpageid=9', 'hostname=a%20b', 'uuid=real%2Fu'])
 	check(index(auth.url, field) >= 0, 'missing form field ' + split(field, '=')[0]);
 
+info.portalconfig.tname = 'zhongshanlg-mobile';
+info.portalconfig.id = 2;
+check(run('login', page).state == 'not_desktop' && length(calls) == 3, 'no password to mobile page');
+check(run('logout', logged).state == 'offline', 'allow logout of existing mobile session');
+info.portalconfig.id = 1;
+check(run('login', page).state == 'not_desktop' && length(calls) == 3, 'mobile template wins over old ID');
+info.portalconfig.tname = null;
+info.portalconfig.id = '2';
+check(run('login', page).state == 'not_desktop' && length(calls) == 3, 'unnamed mobile page');
+info.portalconfig.id = '1';
+check(run('login', page).state == 'online' && index(calls[3].url, 'portalpageid=1&') >= 0, 'unnamed desktop page');
+info.portalconfig.tname = 'zhongshanlg-pc';
 check(run('login', logged).state == 'online' && length(calls) == 1, 'already online');
 check(run('login', { status: 302, location: 'http://10.0.0.1/' }).state == 'online' && length(calls) == 5, 'gateway hop');
 check(run('check', page).state == 'offline' && length(calls) == 1, 'check must never log in');

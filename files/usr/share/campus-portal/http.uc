@@ -3,6 +3,10 @@
 import { popen, readfile, unlink } from 'fs';
 import { DIR } from './control.uc';
 
+// The portal assigns curl's default User-Agent to the mobile template.
+// Use the same desktop client on every request in a session.
+const DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) CampusPortal/1.0';
+
 // No URL, form value, cookie or header is part of the command line. Do not use
 // -L (credential replay), a proxy, curlrc, or a shared browser cookie store.
 const CURL = 'cd ' + DIR + ' && umask 077 && exec curl -q --silent --globoff ' +
@@ -20,7 +24,7 @@ function request(url, ref, xhr, post) {
 	for (let value in [url, ref, post])
 		if (value && match(value, /[^!-~]|["\\]/))
 			return null;
-	let input = 'url = "' + url + '"\n';
+	let input = 'user-agent = "' + DESKTOP_UA + '"\nurl = "' + url + '"\n';
 	if (ref)
 		input += 'referer = "' + ref + '"\n';
 	if (xhr)

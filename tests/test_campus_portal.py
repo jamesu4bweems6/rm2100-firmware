@@ -159,6 +159,32 @@ def stage(base):
     worker = worker.replace("import { cursor } from 'uci';", FAKE_UCI)
     worker = worker.replace("import { clear_session, request } from './http.uc';", FAKE_HTTP)
     (base / 'worker.uc').write_text(worker + WORKER_TEST, encoding='utf-8', newline='\n')
+    # Exercise the actual curl configuration writer without opening a connection.
+    http = (MODULE / 'http.uc').read_text(encoding='utf-8')
+    http = http.replace("import { popen, readfile, unlink } from 'fs';", r"""
+function popen(cmd, mode) {
+    return {
+        write: function(input) {
+            assert(index(input, 'user-agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CampusPortal/1.0"\n') >= 0,
+                   'missing desktop User-Agent');
+            return length(input);
+        },
+        close: () => 0
+    };
+}
+function readfile(path) { return 'HTTP/1.1 200 OK\r\n\r\n'; }
+function unlink(path) {}
+""")
+    assert "import { popen" not in http
+    (base / 'http.uc').write_text(http, encoding='utf-8', newline='\n')
+    (base / 'transport.uc').write_text("""
+import { request } from './http.uc';
+for (let path in ['/', '/portal.do', '/PortalJsonAction.do', '/quickauth.do', '/quickauthdisconn.do']) {
+    let response = request('http://example.invalid' + path, 'http://example.invalid/',
+                           path != '/' && path != '/portal.do', path == '/quickauthdisconn.do' ? 'test=1' : null);
+    assert(response?.status == 200, 'transport failed');
+}
+""", encoding='utf-8', newline='\n')
     rpc = RPC.read_text(encoding='utf-8').replace("import { cursor } from 'uci';", FAKE_UCI)
     rpc = rpc.replace('/usr/share/campus-portal/control.uc', './control.uc')
     rpc = rpc.replace('/var/run/campus-portal.pid', 'pid').replace("'/proc/' + pid + '/cmdline'", "'cmdline'")
@@ -172,7 +198,7 @@ class CampusPortal(unittest.TestCase):
     def test_worker_and_rpc(self):
         with tempfile.TemporaryDirectory() as tmp:
             stage(Path(tmp))
-            for cmd in (['worker.uc', 'ban'], ['worker.uc', 'restart'], ['check.uc']):
+            for cmd in (['transport.uc'], ['worker.uc', 'ban'], ['worker.uc', 'restart'], ['check.uc']):
                 subprocess.run([UCODE, *cmd], check=True, cwd=tmp, timeout=10)
 
     def test_overlay(self):

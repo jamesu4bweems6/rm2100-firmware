@@ -29,7 +29,7 @@ chmod 0755 /etc/init.d/campus-portal
 rm -f /etc/init.d/campus-auth /usr/bin/campus-auth /etc/uci-defaults/93-campus-auth \
 	/usr/share/rpcd/ucode/campusauth /usr/share/rpcd/acl.d/campusauth.json \
 	/usr/share/luci/menu.d/campusauth.json /usr/share/ucitrack/campusauth.json \
-	/www/luci-static/resources/view/campus-portal.js \
+	/www/luci-static/resources/view/campus-portal.js /www/luci-static/resources/view/campus-portal-v2.js \
 	/www/luci-static/resources/view/campusauth.js /tmp/campus-auth.status \
 	/tmp/campus-auth.params /tmp/campus-auth.cookies
 rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true

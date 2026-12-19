@@ -159,6 +159,10 @@ function authenticate(action, cfg, request) {
 
 	if (!config?.timestamp || !config.uuid || config.id == null || !mac)
 		return { state: 'bad_config' };
+	// Keep the server-issued page ID paired with its timestamp and UUID.
+	// If the template name is absent, only page 1 is known to be desktop.
+	if (config.tname ? !match(config.tname, /-pc$/i) : ('' + config.id) !== '1')
+		return { state: 'not_desktop' };
 	if (info.authByRas !== false || (config.listpasscode && config.listpasscode != '0'))
 		return { state: 'interactive' };
 	let data = form({

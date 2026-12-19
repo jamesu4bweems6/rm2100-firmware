@@ -93,7 +93,7 @@ function run(job) {
 		held = true;
 		save_file(HOLD, '1');
 	}
-	else if (match(info.state, /^(unreachable|page_failed|bad_config|bad_reply|unexpected|maintenance)$/)) {
+	else if (match(info.state, /^(unreachable|page_failed|bad_config|bad_reply|unexpected|maintenance|not_desktop)$/)) {
 		retry = retry ? retry * 2 : delay;
 		if (retry > 3600)
 			retry = 3600;

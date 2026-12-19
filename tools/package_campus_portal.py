@@ -16,7 +16,7 @@ FILES = (
     'usr/share/luci/menu.d/luci-app-campus-portal.json',
     'usr/share/rpcd/acl.d/luci-app-campus-portal.json',
     'usr/share/rpcd/ucode/campus-portal',
-    'www/luci-static/resources/view/campus-portal-v2.js',
+    'www/luci-static/resources/view/campus-portal-v3.js',
 )
 
 

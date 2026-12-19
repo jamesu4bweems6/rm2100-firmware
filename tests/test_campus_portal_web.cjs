@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const source = fs.readFileSync(path.join(__dirname, '../files/www/luci-static/resources/view/campus-portal-v2.js'), 'utf8');
+const source = fs.readFileSync(path.join(__dirname, '../files/www/luci-static/resources/view/campus-portal-v3.js'), 'utf8');
 const calls = [], buttons = {}, inputs = {}, messages = [];
 let st = { running: true, state: 'online' }, refresh, status, admin = true;
 function E(tag, attrs = {}, children = []) {
@@ -59,6 +59,9 @@ const view = new Function('view', 'rpc', 'ui', 'poll', 'E', 'L', 'window', sourc
 	await refresh();
 	assert.match(status.textContent, /06:30/);
 	assert.equal(!!buttons['仅检测'].disabled, false);
+	st = { running: true, state: 'not_desktop' };
+	await refresh();
+	assert.match(status.textContent, /电脑版登录页.*未提交密码/);
 	st = { running: true, state: 'checking' };
 	await refresh();
 	assert(buttons['保存设置'].disabled);
