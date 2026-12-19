@@ -40,6 +40,10 @@ START=18
 # This is a one-shot rc.common script, not a procd-managed process.
 start() {
 	local ruleset
+	# 断电重启后，S19 先使用普通上游和直连规则，S55 检查代理可用后再启用。
+	if [ -x /usr/libexec/campus-antidetect/ctl ]; then
+		/usr/libexec/campus-antidetect/ctl prepare-boot || logger -t campus-fw4guard "campus proxy boot cleanup failed"
+	fi
 	# no drop-ins -> nothing to guard
 	ls /etc/nftables.d/*.nft >/dev/null 2>&1 || return 0
 

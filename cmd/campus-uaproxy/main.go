@@ -226,7 +226,17 @@ func main() {
 	maxConns := flag.Int("max-conns", 512, "Maximum concurrent proxied connections")
 	dialTimeout := flag.Duration("dial-timeout", 8*time.Second, "Upstream TCP dial timeout")
 	mark := flag.Int("mark", 0, "Optional SO_MARK on upstream sockets (reserved for tunnel routing)")
+	checkDNS := flag.String("check-dns", "", "Check local DNS proxy ports and print the working ports, then exit")
 	flag.Parse()
+
+	if *checkDNS != "" {
+		ports := healthyDNSPorts(*checkDNS, 2*time.Second)
+		if len(ports) == 0 {
+			os.Exit(1)
+		}
+		fmt.Println(strings.Join(ports, " "))
+		return
+	}
 
 	targetUA := sanitizeUA(*ua)
 	if *maxConns < 16 {

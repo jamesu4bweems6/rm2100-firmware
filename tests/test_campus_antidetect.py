@@ -84,6 +84,10 @@ uci() {
 			uci_set_one "$1.@$2[$idx]=$2"
 			;;
 		commit)
+			if [ "$1" = dhcp ] && [ -f "$STATE/dhcp_commit_fail_once" ]; then
+				rm -f "$STATE/dhcp_commit_fail_once"
+				return 1
+			fi
 			cp "$STATE/uci.db" "$STATE/uci.committed"
 			;;
 		revert)
@@ -129,7 +133,7 @@ nft() {
 }
 fw4() {
 	echo "fw4 $*" >> "$STATE/calls"
-	return 0
+	[ ! -f "$STATE/fw4_fail" ]
 }
 dnsmasq() {
 	echo "dnsmasq $*" >> "$STATE/calls"
@@ -138,13 +142,32 @@ dnsmasq() {
 }
 pidof() {
 	case "$1" in
-		campus-uaproxy) [ -f "$STATE/ua_running" ] ;;
+		campus-uaproxy) [ -f "$STATE/ua_running" ] && echo 12345 ;;
 		https-dns-proxy) [ -f "$STATE/doh_running" ] ;;
 		*) return 1 ;;
 	esac
 }
+netstat() {
+	[ -f "$STATE/ua_running" ] && [ ! -f "$STATE/no_listener" ] || return 0
+	pid=12345
+	[ ! -f "$STATE/wrong_listener" ] || pid=1234
+	port=$(uci -q get campus-antidetect.main.ua_listen_port)
+	echo "tcp 0 0 0.0.0.0:$port 0.0.0.0:* LISTEN $pid/campus-uaproxy"
+}
 logger() { echo "log $*" >> "$STATE/calls"; }
-lock() { :; }
+flock() {
+	if [ "$USE_SYSTEM_FLOCK" = 1 ]; then
+		command flock "$@"
+		return $?
+	fi
+	if [ "$TEST_LOCKED" = 1 ]; then
+		echo "recursive lock $*" >> "$STATE/calls"
+		return 1
+	fi
+	echo "flock $*" >> "$STATE/calls"
+	[ ! -f "$STATE/lock_busy" ] || return 1
+	export TEST_LOCKED=1
+}
 sleep() { :; }
 '''
 
@@ -184,17 +207,28 @@ class FakeRouter:
         self.portal = self.dir / 'portal.status'
         self.ua_stats = self.dir / 'uaproxy.json'
         self.warn = self.dir / 'warn'
+        self.runtime = self.dir / 'run'
         self.quarantine = self.dir / 'nftables.d.disabled'
         self.quarantine.mkdir()
 
         self.ua_bin = self.dir / 'campus-uaproxy'
-        self.ua_bin.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8', newline='\n')
+        self.ua_bin.write_text(
+            '#!/bin/sh\n'
+            '[ "$1" = -check-dns ] || exit 1\n'
+            'echo "probe $2" >> "$STATE/calls"\n'
+            '[ ! -f "$STATE/probe_fail" ] || exit 1\n'
+            'if [ -f "$STATE/healthy" ]; then cat "$STATE/healthy"; else echo "$2" | tr , " "; fi\n',
+            encoding='utf-8', newline='\n')
         self.ua_bin.chmod(0o755)
 
         self.ua_init = self.dir / 'init-uaproxy'
+        # rc.common calls stop (and the actual service_stopped hook) on restart too.
+        hook = re.search(r'(?ms)^service_stopped\(\) \{.*?^\}', INIT_UA.read_text(encoding='utf-8'))[0]
         self.ua_init.write_text(
             '#!/bin/sh\n'
+            'CTL="$STATE/ctl.sh"\n' + hook + '\n'
             'echo "ua-init $*" >> "$STATE/calls"\n'
+            'case "$1" in stop|restart) rm -f "$STATE/ua_running"; service_stopped ;; esac\n'
             'case "$1" in\n'
             '  start|restart) [ -f "$STATE/ua_start_fail" ] || : > "$STATE/ua_running" ;;\n'
             '  stop) rm -f "$STATE/ua_running" ;;\n'
@@ -216,9 +250,18 @@ class FakeRouter:
         self.doh_init.chmod(0o755)
 
         self.dnsmasq_init = self.dir / 'init-dnsmasq'
-        self.dnsmasq_init.write_text('#!/bin/sh\necho "dnsmasq-init $*" >> "$STATE/calls"\n',
-                                     encoding='utf-8', newline='\n')
+        self.dnsmasq_init.write_text(
+            '#!/bin/sh\necho "dnsmasq-init $*" >> "$STATE/calls"\n'
+            'if [ "$1" = restart ]; then\n'
+            '  if [ -f "$STATE/restart_fail_once" ]; then rm -f "$STATE/restart_fail_once"; exit 1; fi\n'
+            '  if [ -f "$CAMPUS_AD_DNSMASQ_CONF" ]; then cp "$CAMPUS_AD_DNSMASQ_CONF" "$STATE/live.conf"; fi\n'
+            'fi\n', encoding='utf-8', newline='\n')
         self.dnsmasq_init.chmod(0o755)
+        self.firewall_init = self.dir / 'init-firewall'
+        self.firewall_init.write_text(
+            '#!/bin/sh\necho "firewall-init $*" >> "$STATE/calls"\n'
+            '[ ! -f "$STATE/firewall_fail" ]\n', encoding='utf-8', newline='\n')
+        self.firewall_init.chmod(0o755)
 
     def _write_db(self, db):
         lines = [f'{k}={v}\n' for k, v in sorted(db.items())]
@@ -245,10 +288,11 @@ class FakeRouter:
     def reset_calls(self):
         (self.dir / 'calls').unlink(missing_ok=True)
 
-    def run(self, *args):
+    def run(self, *args, real_lock=False):
         body = CTL.read_text(encoding='utf-8').replace('#!/bin/sh\n', '', 1)
         script = self.dir / 'ctl.sh'
-        script.write_text(STUBS + body, encoding='utf-8', newline='\n')
+        script.write_text('#!/bin/sh\n' + STUBS + body, encoding='utf-8', newline='\n')
+        script.chmod(0o755)
         path_val = os.environ.get('PATH', '')
         sh_dir = str(Path(self.sh[0]).parent)
         if os.name == 'nt' and sh_dir not in path_val.split(os.pathsep):
@@ -258,6 +302,7 @@ class FakeRouter:
             PATH=path_val,
             PYTHON_BIN=Path(sys.executable).as_posix(),
             STATE=self.dir.as_posix(),
+            USE_SYSTEM_FLOCK='1' if real_lock else '0',
             CAMPUS_AD_NFT=self.nft.as_posix(),
             CAMPUS_AD_DNSMASQ_DIR=self.dnsmasq_dir.as_posix(),
             CAMPUS_AD_DNSMASQ_CONF=self.dnsmasq_conf.as_posix(),
@@ -267,6 +312,8 @@ class FakeRouter:
             CAMPUS_AD_UAPROXY_STATS=self.ua_stats.as_posix(),
             CAMPUS_AD_DOH_INIT=self.doh_init.as_posix(),
             CAMPUS_AD_DNSMASQ_INIT=self.dnsmasq_init.as_posix(),
+            CAMPUS_AD_FIREWALL_INIT=self.firewall_init.as_posix(),
+            CAMPUS_AD_RUN_DIR=self.runtime.as_posix(),
             CAMPUS_AD_WAIT_LOOPS='1',
             CAMPUS_AD_LEASES=self.leases.as_posix(),
             CAMPUS_AD_PORTAL_STATUS=self.portal.as_posix(),
@@ -274,6 +321,7 @@ class FakeRouter:
             CAMPUS_AD_QUARANTINE=self.quarantine.as_posix(),
             CAMPUS_AD_LOCK=(self.dir / 'lock').as_posix(),
         )
+        self.env = env
         return subprocess.run(self.sh + [script.as_posix(), *args], capture_output=True, env=env, timeout=30)
 
 
@@ -309,7 +357,7 @@ class AntidetectCtlTests(unittest.TestCase):
         self.assertIn('3.3.3.3', text)
         self.assertIn('10.0.0.0/8', text)
         self.assertIn('192.168.0.0/16', text)
-        self.assertIn('meta mark & 0x40000000 == 0 ip daddr != @campus_uaproxy_bypass4 tcp dport { 80, 8080 } counter redirect to :10880', text)
+        self.assertIn('meta mark & 0x40000000 == 0 ip daddr != @campus_uaproxy_bypass4 tcp dport { 80, 8080 } ct mark set ct mark | 0x20000000 counter redirect to :10880', text)
 
     def test_apply_disables_offload_and_starts_services_and_upstream_doh(self):
         self.r.set_uci('firewall.@defaults[0].flow_offloading', '1')
@@ -333,6 +381,192 @@ class AntidetectCtlTests(unittest.TestCase):
         self.assertIn('server=/edu.cn/10.1.1.1', dns_text)
         self.assertIn('server=/edu.cn/10.1.1.2', dns_text)
         self.assertIn('campus_uaproxy_redirect', self.r.nft.read_text(encoding='utf-8'))
+
+    def test_restart_and_disable_do_not_reenter_lock_but_manual_stop_cleans_up(self):
+        r = self.r
+        self.assertEqual(r.run('apply').returncode, 0)
+        self.assertNotIn('recursive lock', '\n'.join(r.calls()))
+        self.assertEqual(r.calls().count('flock 9'), 1)
+        self.assertIn('campus_uaproxy_redirect', r.nft.read_text(encoding='utf-8'))
+        stopped = subprocess.run(self.sh + [r.ua_init.as_posix(), 'stop'], env=r.env,
+                                 capture_output=True, timeout=15)
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        self.assertIn('flock -n 9', r.calls())
+        self.assertNotIn('campus_uaproxy_redirect', r.nft.read_text(encoding='utf-8'))
+        self.assertEqual(r.run('profile', 'compatible').returncode, 0)
+        self.assertNotIn('recursive lock', '\n'.join(r.calls()))
+        (r.dir / 'lock_busy').touch()
+        r.reset_calls()
+        self.assertEqual(r.run('apply').returncode, 4)
+        self.assertEqual(r.calls(), ['flock 9'])
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux flock integration')
+    def test_linux_flock_applies_only_after_release(self):
+        import fcntl
+        r = self.r
+        self.assertEqual(r.run('apply', real_lock=True).returncode, 0)
+        self.assertIn('campus_uaproxy_redirect', r.nft.read_text(encoding='utf-8'))
+        with (r.dir / 'lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # An independent stop can race the controller while holding
+            # procd's own service lock. Its callback must never wait for us.
+            stopped = subprocess.run(self.sh + [r.ua_init.as_posix(), 'stop'], env=r.env,
+                                     capture_output=True, timeout=5)
+            self.assertEqual(stopped.returncode, 0, stopped.stderr)
+            self.assertIn('campus_uaproxy_redirect', r.nft.read_text(encoding='utf-8'))
+        self.assertEqual(r.run('check-health', real_lock=True).returncode, 0)
+        self.assertNotIn('campus_uaproxy_redirect', r.nft.read_text(encoding='utf-8'))
+
+    def test_dns_validation_failure_preserves_wan_and_fails_whole_apply(self):
+        r = self.r
+        r.dnsmasq_conf.write_bytes(DEFAULT_DNSMASQ.read_bytes())
+        r.set_uci('dhcp.@dnsmasq[0].noresolv', '0')
+        r.set_uci('dhcp.@dnsmasq[0].confdir', '/tmp/custom.d')
+        (r.dir / 'dnsmasq_fail').touch()
+        self.assertEqual(r.run('apply').returncode, 3)
+        self.assertEqual(r.uci()['dhcp.@dnsmasq[0].noresolv'], '0')
+        self.assertEqual(r.uci()['dhcp.@dnsmasq[0].confdir'], '/tmp/custom.d')
+        self.assertEqual(r.dnsmasq_conf.read_bytes(), DEFAULT_DNSMASQ.read_bytes())
+        self.assertNotIn('dnsmasq-init restart', r.calls())
+        self.assertFalse((r.runtime / 'doh.ready').exists())
+        self.assertTrue((r.runtime / 'dns.pending').exists())
+        (r.dir / 'dnsmasq_fail').unlink()
+        self.assertEqual(r.run('check-health').returncode, 0)
+        self.assertFalse((r.runtime / 'dns.pending').exists())
+        self.assertNotIn('配置校验失败', r.warn.read_text(encoding='utf-8'))
+
+    def test_dns_commit_and_restart_failures_restore_old_configuration(self):
+        r = self.r
+        self.assertEqual(r.run('apply-dns').returncode, 0)
+        before = r.dnsmasq_conf.read_bytes()
+        r.set_uci('campus-antidetect.main.upstream_doh', '0')
+        for fault in ['dhcp_commit_fail_once', 'restart_fail_once']:
+            with self.subTest(fault=fault):
+                r.reset_calls()
+                (r.dir / fault).touch()
+                self.assertEqual(r.run('apply-dns').returncode, 3)
+                self.assertEqual(r.uci()['dhcp.@dnsmasq[0].noresolv'], '1')
+                self.assertEqual(r.dnsmasq_conf.read_bytes(), before)
+                self.assertEqual((r.dir / 'live.conf').read_bytes(), before)
+                self.assertNotIn('doh-init stop', r.calls())
+                self.assertTrue((r.runtime / 'dns.pending').exists())
+        self.assertEqual(r.run('apply-dns').returncode, 0)
+        self.assertFalse((r.runtime / 'dns.pending').exists())
+        self.assertEqual(r.uci()['dhcp.@dnsmasq[0].noresolv'], '0')
+        self.assertIn('doh-init stop', r.calls())
+
+    def test_runtime_dns_failure_and_recovery_without_restarting_proxy(self):
+        r = self.r
+        (r.dir / 'probe_fail').touch()
+        self.assertEqual(r.run('apply-dns').returncode, 0)
+        self.assertTrue((r.dir / 'doh_running').exists())
+        self.assertNotIn('server=127.', r.dnsmasq_conf.read_text(encoding='utf-8'))
+        r.reset_calls()
+        (r.dir / 'probe_fail').unlink()
+        (r.dir / 'healthy').write_bytes(b'5054\n')
+        self.assertEqual(r.run('check-health').returncode, 0)
+        self.assertEqual(r.uci()['dhcp.@dnsmasq[0].noresolv'], '1')
+        live = (r.dir / 'live.conf').read_text(encoding='utf-8')
+        self.assertIn('server=127.0.0.1#5054', live)
+        self.assertNotIn('#5053', live)
+        self.assertNotIn('未通过解析检查', r.warn.read_text(encoding='utf-8'))
+        self.assertEqual(r.run('check-health').returncode, 0)
+        self.assertEqual(r.calls().count('dnsmasq-init restart'), 1, '健康状态不变时不应重启 DNS')
+        (r.dir / 'probe_fail').touch()
+        self.assertEqual(r.run('check-health').returncode, 0)
+        self.assertEqual(r.uci()['dhcp.@dnsmasq[0].noresolv'], '0')
+        self.assertNotIn('server=127.', (r.dir / 'live.conf').read_text(encoding='utf-8'))
+        self.assertFalse((r.runtime / 'doh.ready').exists())
+        (r.dir / 'probe_fail').unlink()
+        self.assertEqual(r.run('check-health').returncode, 0)
+        (r.dir / 'doh_running').unlink()
+        self.assertEqual(r.run('check-health').returncode, 0)
+        self.assertEqual(r.uci()['dhcp.@dnsmasq[0].noresolv'], '0')
+        self.assertNotIn('doh-init restart', r.calls())
+
+    def test_runtime_ua_listener_and_cold_boot_cleanup(self):
+        r = self.r
+        self.assertEqual(r.run('apply').returncode, 0)
+        r.reset_calls()
+        (r.dir / 'ua_running').unlink()
+        self.assertEqual(r.run('check-health').returncode, 0)
+        self.assertNotIn('campus_uaproxy_redirect', r.nft.read_text(encoding='utf-8'))
+        (r.dir / 'ua_running').touch()
+        for fault in ['wrong_listener', 'no_listener']:
+            (r.dir / fault).touch()
+            self.assertEqual(r.run('check-health').returncode, 0)
+            self.assertNotIn('campus_uaproxy_redirect', r.nft.read_text(encoding='utf-8'))
+            (r.dir / fault).unlink()
+        self.assertEqual(r.run('check-health').returncode, 0)
+        self.assertIn('campus_uaproxy_redirect', r.nft.read_text(encoding='utf-8'))
+        self.assertEqual(r.calls().count('fw4 -q reload'), 2)
+        self.assertNotIn('ua-init restart', r.calls())
+        r.reset_calls()
+        self.assertEqual(r.run('prepare-boot').returncode, 0)
+        self.assertNotIn('campus_uaproxy_redirect', r.nft.read_text(encoding='utf-8'))
+        self.assertNotIn('server=127.', r.dnsmasq_conf.read_text(encoding='utf-8'))
+        self.assertEqual(r.uci()['dhcp.@dnsmasq[0].noresolv'], '0')
+        self.assertNotIn('fw4 -q reload', r.calls())
+        self.assertNotIn('dnsmasq-init restart', r.calls())
+
+    def test_boot_repairs_interrupted_dns_switch_and_disabled_hotplug_is_noop(self):
+        r = self.r
+        r.set_uci('dhcp.@dnsmasq[0].confdir', r.dnsmasq_dir.as_posix())
+        r.set_uci('dhcp.@dnsmasq[0].noresolv', '1')
+        self.assertFalse(r.dnsmasq_conf.exists())
+        self.assertEqual(r.run('prepare-boot').returncode, 0)
+        self.assertEqual(r.uci()['dhcp.@dnsmasq[0].noresolv'], '0')
+        r.set_uci('campus-antidetect.main.upstream_doh', '0')
+        r.set_uci('dhcp.@dnsmasq[0].confdir', '/custom')
+        self.assertEqual(r.run('refresh-dns-bypass').returncode, 0)
+        self.assertEqual(r.uci()['dhcp.@dnsmasq[0].confdir'], '/custom')
+        self.assertNotIn('dnsmasq-init restart', r.calls())
+
+    def test_failed_firewall_reload_rolls_back_and_retries(self):
+        r = self.r
+        r.nft.write_bytes(DEFAULT_NFT.read_bytes())
+        (r.dir / 'fw4_fail').touch()
+        (r.dir / 'firewall_fail').touch()
+        self.assertEqual(r.run('apply').returncode, 3)
+        self.assertEqual(r.nft.read_bytes(), DEFAULT_NFT.read_bytes())
+        self.assertTrue((r.runtime / 'fw.pending').exists())
+        self.assertIn('firewall-init reload', r.calls())
+        (r.dir / 'firewall_fail').unlink()
+        self.assertEqual(r.run('apply-nft').returncode, 0)
+        self.assertFalse((r.runtime / 'fw.pending').exists())
+        self.assertNotIn('防火墙重载失败', r.warn.read_text(encoding='utf-8'))
+        self.assertIn('campus_uaproxy_redirect', r.nft.read_text(encoding='utf-8'))
+        self.assertEqual(r.calls().count('firewall-init reload'), 2)
+
+    def test_offload_only_change_reloads_even_with_identical_nft(self):
+        r = self.r
+        r.nft.write_bytes(DEFAULT_NFT.read_bytes())
+        r.set_uci('campus-antidetect.main.ua_rewrite', '0')
+        r.set_uci('campus-antidetect.main.upstream_doh', '0')
+        r.set_uci('firewall.@defaults[0].flow_offloading', '1')
+        (r.dir / 'fw4_fail').touch()
+        (r.dir / 'firewall_fail').touch()
+        self.assertEqual(r.run('apply').returncode, 3)
+        self.assertEqual(r.nft.read_bytes(), DEFAULT_NFT.read_bytes())
+        self.assertEqual(r.uci()['firewall.@defaults[0].flow_offloading'], '0')
+        (r.dir / 'fw4_fail').unlink()
+        self.assertEqual(r.run('check-health').returncode, 0)
+        self.assertEqual(r.run('check-health').returncode, 0)
+        self.assertEqual(r.calls().count('fw4 -q reload'), 2)
+        self.assertFalse((r.runtime / 'fw.pending').exists())
+
+    def test_decimal_options_survive_json_and_rendering(self):
+        r = self.r
+        res = r.run('configure', 'synrate_limit=040', 'synrate_burst=00100',
+                    'ua_listen_port=010880', 'flowcap_limit=0300', 'ua_ports=080 80 08080')
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(r.uci()['campus-antidetect.main.synrate_limit'], '40')
+        self.assertEqual(r.uci()['campus-antidetect.main.ua_ports'], '80 8080')
+        r.set_uci('campus-antidetect.main.synrate_limit', '0040')
+        cfg = json.loads(r.run('status').stdout)['config']
+        self.assertEqual([cfg[k] for k in ('synrate_limit', 'synrate_burst', 'ua_listen_port', 'flowcap_limit')],
+                         [40, 100, 10880, 300])
+        self.assertIn(b'over 40/second burst 100', r.run('render-nft').stdout)
 
     def test_doh_and_uaproxy_fail_safe_fallbacks(self):
         # 模拟先前曾启用 DoH（noresolv=1），随后代理启动失败，必须主动回退 noresolv=0 防止断网
@@ -383,7 +617,10 @@ class AntidetectCtlTests(unittest.TestCase):
         dns_text = self.r.dnsmasq_conf.read_text(encoding='utf-8')
         self.assertIn('server=/edu.cn/10.2.3.4', dns_text)
         self.assertNotIn('10.1.1.1', dns_text)
-        self.assertTrue(any(c.startswith('dnsmasq-init ') for c in self.r.calls()))
+        self.assertIn('dnsmasq-init restart', self.r.calls())
+        self.assertEqual((self.r.dir / 'live.conf').read_text(encoding='utf-8'), dns_text)
+        self.assertEqual(self.r.run('refresh-dns-bypass').returncode, 0)
+        self.assertEqual(self.r.calls().count('dnsmasq-init restart'), 1)
 
     def test_configure_validation_and_modes(self):
         for bad in [('ttl_mode=99',), ('ipid_mode=bogus',), ('synrate_limit=9999',),
@@ -438,6 +675,9 @@ class AntidetectCtlTests(unittest.TestCase):
         self.assertIs(data['runtime']['flow_offloading'], False)
         self.assertIs(data['runtime']['uaproxy_running'], True)
         self.assertIs(data['runtime']['doh_running'], True)
+        self.assertIs(data['runtime']['doh_healthy'], True)
+        self.assertIs(data['runtime']['fw_reload_pending'], False)
+        self.assertIs(data['runtime']['dns_reload_pending'], False)
         self.assertEqual(data['counters']['ttl_postrouting'], {'loaded': True, 'packets': 125})
         self.assertEqual(data['counters']['tcpts_strip'], {'loaded': True, 'packets': 33})
         self.assertEqual(data['counters']['uaproxy_redirect'], {'loaded': True, 'packets': 19})
@@ -448,6 +688,52 @@ class AntidetectCtlTests(unittest.TestCase):
 
 
 class FileAndWorkflowTests(unittest.TestCase):
+    def test_portal_status_path_matches_actual_writer(self):
+        src = ROOT / 'files/usr/share/campus-portal'
+        control = (src / 'control.uc').read_text(encoding='utf-8')
+        worker = (src / 'worker.uc').read_text(encoding='utf-8')
+        directory = re.search(r"const DIR = '([^']+)'", control)[1]
+        suffix = re.search(r"save_file\(DIR \+ '(/status)'", worker)[1]
+        default = re.search(r'PORTAL_STATUS=\$\{CAMPUS_AD_PORTAL_STATUS:-([^}]+)}', CTL.read_text(encoding='utf-8'))[1]
+        self.assertEqual(default, directory + suffix)
+
+    def test_procd_registers_health_monitor_and_early_cleanup(self):
+        sh = shell()
+        if not sh:
+            self.skipTest('requires ash/dash')
+        with tempfile.TemporaryDirectory(prefix='campus-watch-') as tmp:
+            script = Path(tmp) / 'init.sh'
+            script.write_text(INIT_AD.read_text(encoding='utf-8') + r'''
+CTL=/bin/sh
+procd_open_instance() { echo open; }
+procd_set_param() { echo "set $*"; }
+procd_close_instance() { echo close; }
+[ "$USE_PROCD" = 1 ] || exit 1
+start_service
+''', encoding='utf-8', newline='\n')
+            res = subprocess.run(sh + [script.as_posix()], capture_output=True, timeout=5)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn(b'set command /bin/sh watch', res.stdout)
+            self.assertIn(b'set respawn ', res.stdout)
+        guard = (DEFAULTS.parent / '89-campus-fw4guard').read_text(encoding='utf-8')
+        self.assertLess(guard.index('ctl prepare-boot'), guard.index('ruleset=$(fw4 print'))
+        self.assertIn('ifupdate', HOTPLUG.read_text(encoding='utf-8'))
+
+    def test_luci_displays_real_failure_states(self):
+        res = subprocess.run(['node', str(ROOT / 'tests/test_campus_antidetect_web.cjs')],
+                             capture_output=True, timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr.decode())
+
+    def test_current_documentation_matches_overlay(self):
+        readme = (ROOT / 'README.md').read_text(encoding='utf-8').split('代码仓库：')[0]
+        version = re.search(r'echo "([^"]+)" > /etc/campus-fix-version', BANNER.read_text(encoding='utf-8'))[1]
+        self.assertIn('应显示 ' + version, readme)
+        self.assertIn('简体中文 + v' + version, readme)
+        self.assertNotIn('目前未集成 DoH 域名/IP 名单', readme)
+        for name in re.findall(r'\d{2}-campus-[a-z0-9-]+\.nft', readme):
+            self.assertTrue((DEFAULT_NFT.parent / name).is_file(), name)
+        self.assertIn(DEFAULT_NFT.name, readme.split('## 固件文件清单')[1])
+
     def test_shell_syntax(self):
         sh = shell()
         if not sh:
@@ -481,6 +767,7 @@ class FileAndWorkflowTests(unittest.TestCase):
         self.assertIn('PKGS="$PKGS https-dns-proxy"', build)
         self.assertIn('python3 tests/test_campus_antidetect.py', build)
         self.assertIn('--render-strict', build)
+        self.assertIn('unshare --net python3 tests/test_proxy_isolation.py', build)
         self.assertIn('www/luci-static/resources/view/campus-antidetect-v1.js', build)
 
 

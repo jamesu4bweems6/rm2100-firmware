@@ -12,7 +12,7 @@ CTL=/usr/libexec/campus-antidetect/ctl
 
 start_service() {
 	[ -x "$PROG" ] || return 0
-	local enabled ua_rewrite preset custom strip_ch listen_port target_ua
+	local enabled ua_rewrite preset strip_ch listen_port target_ua
 	enabled=$(uci -q get campus-antidetect.main.enabled 2>/dev/null)
 	ua_rewrite=$(uci -q get campus-antidetect.main.ua_rewrite 2>/dev/null)
 	[ "${enabled:-1}" = "1" ] && [ "${ua_rewrite:-1}" = "1" ] || return 0
@@ -21,7 +21,7 @@ start_service() {
 	[ -n "$preset" ] || preset=windows
 	strip_ch=$(uci -q get campus-antidetect.main.ua_strip_ch 2>/dev/null)
 	[ -n "$strip_ch" ] || strip_ch=1
-	listen_port=$(uci -q get campus-antidetect.main.ua_listen_port 2>/dev/null)
+	listen_port=$(uci -q get campus-antidetect.main.ua_listen_port 2>/dev/null | sed 's/^0*//')
 	case "$listen_port" in
 		''|*[!0-9]*) listen_port=10880 ;;
 	esac
@@ -46,7 +46,9 @@ start_service() {
 }
 
 service_stopped() {
-	[ -x "$CTL" ] && "$CTL" apply-nft --no-ua >/dev/null 2>&1
+	# rc.common 的 restart 同步执行 stop。由 ctl 发起时只在外层更新一次。
+	[ "$CAMPUS_AD_MANAGED" = 1 ] && return 0
+	[ -x "$CTL" ] && CAMPUS_AD_NOTIFY=1 "$CTL" apply-nft --no-ua >/dev/null 2>&1
 }
 
 service_triggers() {

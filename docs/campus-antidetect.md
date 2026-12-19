@@ -1,6 +1,6 @@
 # 校园网反检测与多设备伪装（campus-antidetect）
 
-对应固件版本：v2.17.0。管理入口：LuCI **「网络 → 防检测与诊断」**；命令行：`/usr/libexec/campus-antidetect/ctl`。
+对应固件版本：v2.17.1。管理入口：LuCI **「网络 → 防检测与诊断」**；命令行：`/usr/libexec/campus-antidetect/ctl`。
 
 ## 为什么需要分层开关与实时诊断
 
@@ -22,12 +22,14 @@
 | QUIC / 发现协议 / NTP | UDP/443 QUIC、NetBIOS/SMB/SSDP/mDNS/LLMNR、ICMP 时间戳、多设备 NTP | QUIC 用 `reject` 触发浏览器毫秒级回退 TCP；封锁局域网发现协议与 ICMP 13/14；123 重定向到本机 `ntpd` | `quic_block`、`leak_block`、`ntp_redirect` |
 | 并发突发与严格排查项 | 多设备叠加 SYN 突发、单机高并发流、STUN/WebRTC 探测、IGMP 多播 | 聚合 SYN 限速（默认 40/s 突发 100）；严格档追加每主机并发流上限（300）、STUN UDP 3478/5349/19302 阻断与 IGMP 阻断 | `synrate_*`、`flowcap_*`、`stun_block`、`igmp_block` |
 
-## 安全防变砖与回退机制
+## 故障处理与恢复
 
-1. **写入前校验**：`ctl apply-nft` 先用 `nft -c` 校验完整规则；若目标内核拒绝 `ct count` 动态集合或 `reset tcp option timestamp`，会自动逐项安全降级并写入提示到 LuCI，不中断原有防火墙。
-2. **80 端口防黑洞**：`campus_uaproxy_redirect` 仅在 `campus-uaproxy` 进程确认在线时才写入 `nftables`；服务停止时自动移除重定向，绝不会导致明文 HTTP 断流。
-3. **上游 DoH 防断网**：仅在 `https-dns-proxy` 确认启动运行后才切换 `dnsmasq` `noresolv=1`，并经 `dnsmasq --test` 校验后再重载；代理未就绪时自动保留普通上游 DNS。
-4. **开机 `fw4guard` 兜底**：首刷脚本 `87-campus-antidetect` 早于 `89-campus-fw4guard` 执行，开机阶段由 `fw4guard` 做整表干跑验证。
+1. 开机时，S18 防火墙守卫在校验前清理上次运行遗留的 HTTP 重定向和本机 DoH 上游。S55 由 procd 启动后台检查，首次执行 `ctl apply`，随后每轮间隔 15 秒。手动执行 `ctl check-health` 可立即检查。
+2. HTTP 重定向要求代理进程实际持有配置的监听端口。正常停止会撤销重定向，异常退出和重新监听由后台检查处理。检查间隔内可能短暂断流，已中断的连接需要重试。
+3. 启用 DoH 时，控制器通过本地代理查询 `example.com.` 的 A 记录。两路共用 2 秒超时，只使用解析成功的上游。全部失败时恢复普通 WAN DNS，后续探测成功会自动切回。回退期间 DNS 查询可能以明文发往 WAN。
+4. DNS 片段先通过 `dnsmasq --test` 校验，随后更新文件和 UCI。上游或 WAN 例外发生变化时重启 dnsmasq，短暂影响解析。提交或启动失败时尝试恢复原文件、原选项并重启。请在 LuCI 查看回滚失败提示。
+5. 防火墙配置先经 `nft -c` 校验。不支持的流数上限和时间戳规则会降级。重载失败时恢复原文件，保留待重试标记。仅流卸载开关变化也需要重载。控制器使用随进程释放的文件锁，主动重启代理时由外层统一应用规则。
+6. HTTP 分块上传按 60 秒读取空闲时间处理。分块长度行和每个尾部字段最多 8 KiB，尾部字段合计最多 64 KiB，均含换行。超过限制或格式错误时终止请求。
 
 ## 未知检测方式的排查顺序
 
@@ -38,8 +40,8 @@
 
 ## 验证
 
-- Go 单元测试与 `mipsle` 交叉编译：`cd cmd/campus-uaproxy && go test -v ./...`
-- 控制脚本、配置校验、降级回退、LuCI 视图与镜像核对测试：`python3 tests/test_campus_antidetect.py`
-- CI 在真实 Linux 网络命名空间中用 `nft -c` 同时校验默认规则集与严格全开（含 UA 重定向）规则集，并用 `unsquashfs` 核对 `campus-uaproxy` 为 `ELF 32-bit LSB MIPS` 可执行文件且镜像包含 `https-dns-proxy`。
+- 在仓库根目录执行 `go -C cmd/campus-uaproxy test ./...`。交叉编译由构建工作流单独执行。
+- 执行 `python3 tests/test_campus_antidetect.py`，检查服务停止回调、代理失效和恢复、UCI 与文件回滚、冷启动清理、LuCI 提示。Linux 下还会验证真实 `flock` 竞争。
+- CI 在 Linux 网络命名空间中用 `nft -c` 校验默认与严格规则，用 `tests/test_proxy_isolation.py` 验证已建立的代理连接和同端口内网连接的隔离行为。构建阶段用 `unsquashfs` 核对代理架构与软件包。
 
 > 实机验证边界：上述单元测试、交叉编译与 CI 规则校验已覆盖离线逻辑与语法；在 RM AC2100 真机与具体校园网环境上的实际拦截率、吞吐开销和反封禁效果仍需刷机实测确认。

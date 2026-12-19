@@ -125,6 +125,7 @@ class ReviewFixes(unittest.TestCase):
                         wifi = Path(temp) / "wifi-lanonly.nft"
                         wifi.write_text("table bridge wifi_lanonly {}\n")
                         guard = GUARD.replace("/etc/nftables.d", base + "/nftables.d").replace("/etc/wifi-lanonly.nft", base + "/wifi-lanonly.nft")
+                        guard = guard.replace("/usr/libexec/campus-antidetect/ctl", base + "/absent-controller")
                         # rc.common's default start()/boot() dispatch; no USE_PROCD.
                         script = 'start() { :; }; boot() { start "$@"; };\n' + guard
                         script += f'''

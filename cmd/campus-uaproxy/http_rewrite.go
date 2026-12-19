@@ -13,15 +13,16 @@ import (
 
 const (
 	maxHeaderBytes = 64 * 1024
+	maxChunkLine   = 8 * 1024
 	peekTimeout    = 250 * time.Millisecond
 )
 
 type rewriteConfig struct {
-	targetUA  string
-	fffMode   bool
-	stripCH   bool
-	idleWait  time.Duration
-	peekWait  time.Duration
+	targetUA string
+	fffMode  bool
+	stripCH  bool
+	idleWait time.Duration
+	peekWait time.Duration
 }
 
 type rewriteHooks struct {
@@ -247,15 +248,23 @@ func readHTTPHead(br *bufio.Reader) ([]byte, bool, error) {
 	return buf.Bytes(), false, nil
 }
 
+// ReadSlice bounds memory even if a size extension or trailer never ends.
+// The caller must consume the slice before the next buffered read.
+func chunkLine(br *bufio.Reader) ([]byte, error) {
+	line, err := br.ReadSlice('\n')
+	if err != nil {
+		return nil, err
+	}
+	if len(line) > maxChunkLine || !bytes.HasSuffix(line, []byte("\r\n")) {
+		return nil, errors.New("invalid chunk line")
+	}
+	return line, nil
+}
+
 // copyChunkedBody forwards an HTTP/1.1 chunked request body from br to dst.
 func copyChunkedBody(dst io.Writer, br *bufio.Reader) error {
 	for {
-		sizeLine, err := br.ReadBytes('\n')
-		if len(sizeLine) > 0 {
-			if _, werr := dst.Write(sizeLine); werr != nil {
-				return werr
-			}
-		}
+		sizeLine, err := chunkLine(br)
 		if err != nil {
 			return err
 		}
@@ -263,32 +272,59 @@ func copyChunkedBody(dst io.Writer, br *bufio.Reader) error {
 		if semi := strings.IndexByte(trimmed, ';'); semi >= 0 {
 			trimmed = strings.TrimSpace(trimmed[:semi])
 		}
-		chunkSize, err := strconv.ParseInt(trimmed, 16, 64)
-		if err != nil || chunkSize < 0 {
+		chunkSize, err := strconv.ParseUint(trimmed, 16, 63)
+		if err != nil {
 			return errors.New("invalid chunk size")
 		}
+		if _, err := dst.Write(sizeLine); err != nil {
+			return err
+		}
 		if chunkSize == 0 {
-			// Forward optional trailers until empty \r\n line.
+			remaining := maxHeaderBytes
 			for {
-				tline, terr := br.ReadBytes('\n')
-				if len(tline) > 0 {
-					if _, werr := dst.Write(tline); werr != nil {
-						return werr
-					}
+				tline, err := chunkLine(br)
+				if err != nil {
+					return err
 				}
-				if terr != nil {
-					return terr
+				remaining -= len(tline)
+				if remaining < 0 {
+					return errors.New("chunk trailers too large")
 				}
-				if bytes.Equal(tline, []byte("\r\n")) || bytes.Equal(tline, []byte("\n")) {
+				if _, err := dst.Write(tline); err != nil {
+					return err
+				}
+				if len(tline) == 2 {
 					return nil
 				}
 			}
 		}
-		// Copy chunk payload plus trailing \r\n.
-		if _, err := io.CopyN(dst, br, chunkSize+2); err != nil {
+		if _, err := io.CopyN(dst, br, int64(chunkSize)); err != nil {
+			return err
+		}
+		var crlf [2]byte
+		if _, err := io.ReadFull(br, crlf[:]); err != nil || crlf != [2]byte{'\r', '\n'} {
+			return errors.New("invalid chunk terminator")
+		}
+		if _, err := dst.Write(crlf[:]); err != nil {
 			return err
 		}
 	}
+}
+
+// Keep the absolute header deadline. During a streamed upload allow a full
+// idle interval for each new socket read, including reads within one chunk.
+type requestReader struct {
+	conn net.Conn
+	idle time.Duration
+}
+
+func (r *requestReader) Read(b []byte) (int, error) {
+	if r.idle > 0 {
+		if err := r.conn.SetReadDeadline(time.Now().Add(r.idle)); err != nil {
+			return 0, err
+		}
+	}
+	return r.conn.Read(b)
 }
 
 func closeWrite(c net.Conn) {
@@ -316,7 +352,8 @@ func proxyStream(client, upstream net.Conn, cfg rewriteConfig, hooks rewriteHook
 		closeWrite(client)
 	}()
 
-	br := bufio.NewReaderSize(client, 8192)
+	input := &requestReader{conn: client}
+	br := bufio.NewReaderSize(input, maxChunkLine)
 	firstReq := true
 
 	spliceRest := func(prefix []byte) {
@@ -421,9 +458,11 @@ func proxyStream(client, upstream net.Conn, cfg rewriteConfig, hooks rewriteHook
 		}
 
 		if meta.chunked {
+			input.idle = cfg.idleWait
 			if err := copyChunkedBody(upstream, br); err != nil {
 				break
 			}
+			input.idle = 0
 			continue
 		}
 

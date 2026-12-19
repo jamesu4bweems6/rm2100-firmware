@@ -247,6 +247,16 @@ class FileTests(unittest.TestCase):
         self.assertIn('MARK=0x40000000', ctl, '标记位与转发规则一致')
         self.assertIn('wifi_lanonly_forward', ctl, '状态读取的链名与规则一致')
 
+    def test_existing_proxy_connections_have_per_packet_isolation(self):
+        controller = (ROOT / 'files/usr/libexec/campus-antidetect/ctl').read_text(encoding='utf-8')
+        mark = re.search(r'ct mark set ct mark \| (0x[0-9a-f]+) counter redirect', controller)[1]
+        self.assertEqual(int(mark, 16) & 0x40000000, 0)
+        rule = DROPIN.read_text(encoding='utf-8').split('chain wifi_lanonly_proxy_input {')[1].split('}')[0]
+        self.assertIn('type filter hook input priority filter - 20', rule)
+        self.assertIn(f'meta mark & 0x40000000 != 0 ct mark & {mark} != 0 meta l4proto tcp counter reject with tcp reset', rule)
+        self.assertNotIn('ct state new', rule)
+        self.assertNotIn('dport', rule, '切换端口后旧连接也应受限')
+
     def test_luci_files(self):
         for path in [CTL, DROPIN, HOTPLUG, DEFAULTS, VIEW, MENU, ACL, ROOT / 'files/etc/wifi-lanonly.nft']:
             raw = path.read_bytes()

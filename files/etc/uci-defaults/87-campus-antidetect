@@ -12,7 +12,8 @@ chmod 0755 /usr/libexec/campus-antidetect/ctl \
 mkdir -p /etc/dnsmasq.d
 
 # 应用首刷静态配置（不触发服务重启，由开机序列 S18 fw4guard -> S19 firewall -> S50 uaproxy -> S55 antidetect 依次拉起）
-/usr/libexec/campus-antidetect/ctl apply --boot >/dev/null 2>&1
+/usr/libexec/campus-antidetect/ctl apply --boot >/dev/null 2>&1 ||
+	logger -t campus-antidetect "初始化未完成，请检查防火墙和 DNS 状态"
 
 /etc/init.d/campus-uaproxy enable 2>/dev/null
 /etc/init.d/campus-antidetect enable 2>/dev/null

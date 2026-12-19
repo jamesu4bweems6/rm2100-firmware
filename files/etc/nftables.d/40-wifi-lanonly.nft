@@ -10,3 +10,10 @@ chain wifi_lanonly_forward {
 	type filter hook forward priority filter - 20; policy accept;
 	meta mark & 0x40000000 == 0x40000000 oifname != "br-lan" counter reject with icmpx type admin-prohibited comment "wifi-lanonly: block Wi-Fi to WAN"
 }
+
+# NAT 只处理首包。已有透明代理连接走 input，每个后续包仍须检查当前 SSID 的标记。
+# 仅匹配代理设置的连接位，LAN 管理、邻传和本机 DNS 继续可用。
+chain wifi_lanonly_proxy_input {
+	type filter hook input priority filter - 20; policy accept;
+	iifname "br-lan" meta mark & 0x40000000 != 0 ct mark & 0x20000000 != 0 meta l4proto tcp counter reject with tcp reset comment "wifi-lanonly: close redirected WAN connections"
+}

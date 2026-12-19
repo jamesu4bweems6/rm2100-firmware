@@ -3,7 +3,7 @@
 红米 RM AC2100（MediaTek MT7621A，128MB RAM / 16MB flash）专用 OpenWrt 固件，
 内置**校园网多设备检测规避**套件，通过 GitHub Actions 云端构建，本机无需 Linux 环境。
 
-**当前固件版本：v2.17.0**（刷入后 `cat /etc/campus-fix-version` 查询；LuCI 页脚也显示 `campus-fix vX.Y.Z`）
+**当前固件版本：v2.17.1**（刷入后 `cat /etc/campus-fix-version` 查询；LuCI 页脚也显示 `campus-fix vX.Y.Z`）
 
 **防检测与诊断中心**：LuCI「网络 → 防检测与诊断」统一开关各层多设备反检测规则（TTL/IP-ID/TCP Timestamp 剥离/IPv6 显式阻断/DoH 拦截/上游加密 DNS/明文 HTTP User-Agent 透明改写/流卸载检查），支持一键切换兼容/平衡/严格档位、查看实时规则命中与原始多系统 UA 统计，便于在未知检测机制下逐层排查。详见 [防检测中心说明](docs/campus-antidetect.md)。
 
@@ -45,16 +45,11 @@
 
 新增参考：[dc17c1a/campus-device-bypass](https://github.com/dc17c1a/campus-device-bypass)。该项目以 `wxdet-gate` 首包判流，配合下游代理、加密隧道和 UA3F，补充私有协议与应用层特征的处理思路。
 
-当前固件尚未集成 gate、UA3F 或隧道出口。已覆盖项、差异、接入条件及验证顺序见 [防检测参考对照](docs/anti-detection-reference.md)。本文新增参考与评估说明，运行时规则保持现状；参考方案的效果尚未在本校和 RM2100 真机上验证。
+当前固件尚未集成 gate、UA3F 或隧道出口。历史方案评估见 [v2.12.0 参考对照](docs/anti-detection-reference.md)，本版功能以 [诊断中心说明](docs/campus-antidetect.md) 为准。
 
 ### 可选开关（默认关，按需开）
 
-在 `/etc/nftables.d/20-campus-egress-hygiene.nft` 里取消注释，然后
-`service firewall restart`：
-
-- **IGMP 出方向 DROP**：多播成员报告暴露多接收者。不用校园 IPTV 才能开。
-- **每主机并发连接数上限**（300，dynamic set）：对抗流数统计。取消注释
-  `campus_flowtab4` set 和 `campus_flowcap` chain 两个块。
+在 LuCI「网络 → 防检测与诊断」中调整单项开关并保存。IGMP 阻断会影响校园 IPTV，每主机并发连接上限可能影响多连接下载。两项在平衡档默认关闭。
 
 ### LuCI 页面「校园网 MAC」（网络菜单）
 
@@ -130,8 +125,7 @@
 
 ### 刻意不做的（及理由）
 
-- **不全封 TCP/443 来阻断 DoH**：目前未集成 DoH 域名/IP 名单，53 重定向不覆盖 DoH；
-  QUIC 规则只覆盖经过转发链的 UDP/443。名单和 SNI 识别可作为可选改进，但需评估误伤与覆盖范围
+- **客户端 DoH 拦截范围**由内置域名和 IPv4 地址名单决定，未列出的服务仍可能可用。共享地址也可能影响正常 HTTPS 访问。QUIC 开关单独管理 UDP/443。
 - **IP-ID 保留当前递增策略**：v2.10 起已不再用 flow-hash；固定值对原子包未必异常，
   不能直接推广到可分片包。参考方案的置零条件与本项目的分片改写边界见 [对照说明](docs/anti-detection-reference.md)
 - **不做 LAN 侧 MAC 随机化**：NAT 已隐藏 LAN MAC，多此一举
@@ -139,7 +133,7 @@
 ## 使用方法
 
 1. **构建**：本仓库已配好 Actions。进 **Actions → Build RM AC2100 OpenWrt
-   firmware → Run workflow**，默认参数（24.10.2 + LuCI + Argon 主题 + 简体中文 + v2.16.2）直接 Run，
+   firmware → Run workflow**，默认参数（24.10.2 + LuCI + Argon 主题 + 简体中文 + v2.17.1）直接 Run，
    约 3-5 分钟出包。可调输入：
    - `openwrt_version`：OpenWrt 底包版本
    - `include_luci`：是否带 LuCI（false = 纯 CLI，省内存）
@@ -171,9 +165,10 @@
 ## 首次进系统检查清单
 
 ```
-cat /etc/campus-fix-version        # 应显示 2.16.2
+cat /etc/campus-fix-version        # 默认应显示 2.17.1
+/usr/libexec/campus-antidetect/ctl status          # 当前配置、运行状态和告警
 nft list chain inet fw4 campus_ttl_postrouting     # counter 在涨 = TTL 归一生效
-nft list chain inet fw4 campus_quic_block          # drop 在涨 = 有客户端试图 QUIC
+nft list chain inet fw4 campus_quic_block          # reject 计数记录 UDP/443 请求
 nft list chain inet fw4 campus_leak_block          # 发现协议封锁生效
 logread -e campus-fw4guard                         # 应有 dry-run OK（无输出=无 drop-in 或未跑）
 nft list chain inet fw4 campus_mss_clamp           # counter 在涨 = MSS 归一生效
@@ -184,17 +179,10 @@ uci -q get network.wan.macaddr     # 自定义 WAN MAC（若通过 LuCI 设置�
 
 ## 调整与维护
 
-- **TTL 基准改 64**（校园网按 Linux/Mac/Android 指纹判定时）：LuCI → System → TTYD
-  终端或 ssh，改 `/etc/nftables.d/10-campus-ttl-fix.nft` 里
-  `campus_ttl_postrouting` 两处 `128` → `64`（`campus_ipid_postrouting` 的
-  `ip ttl 64-128` 匹配域不用动），`service firewall restart`
-- **改规则后重建固件**：改 `files/` 下对应文件，commit + push，重新 Run
-  workflow（workflow 里 `PACKAGES` 追加了 `kmod-ipt-nat ip6tables-nft
-  iptables-nft curl`，curl 为 v2.10 认证浏览器形态所需）
-- **某设备必须用指定 DNS**（如公司 VPN 客户端校验）：LuCI 防火墙给它加
-  例外，或删 `/etc/nftables.d/15-campus-dns-fix.nft`
-- **要连校园网 SMB 文件共享**：删 `20-campus-egress-hygiene.nft` 里
-  `tcp dport 445` 那行再 restart
+- 在 LuCI「网络 → 防检测与诊断」调整 TTL、DNS 和协议限制。控制器会重新生成 `10-campus-antidetect.nft` 和 `90-campus-antidetect.conf`，直接编辑这两个文件的改动会被覆盖。
+- VPN 需要指定 DNS 时，检查「强制 LAN DNS 重定向」和「拦截客户端 DoH」的设置。校内域名解析异常时，核对 WAN DNS 和「校园网直连例外域名」。
+- 校园网 SMB 共享受「发现协议与 DoT 853 封锁」影响。此开关也管理其他协议，调整前请评估影响范围。
+- 健康检查每轮间隔 15 秒。代理退出后可能有短暂中断，恢复情况和排查步骤见[诊断中心说明](docs/campus-antidetect.md)。
 
 ## 副作用（均为预期行为）
 
@@ -223,12 +211,14 @@ uci -q get network.wan.macaddr     # 自定义 WAN MAC（若通过 LuCI 设置�
 
 ```
 files/
-├── etc/nftables.d/
-│   ├── 10-campus-ttl-fix.nft        # TTL / IP-ID / DSCP / QUIC（核心）
-│   ├── 15-campus-dns-fix.nft        # LAN DNS 强制重定向
-│   ├── 20-campus-egress-hygiene.nft # DoT/发现协议/ICMP-ts 封锁 + NTP 重定向 + 可选开关
-│   ├── 25-campus-mss.nft           # MSS clamp（v2.8.0 灰度回归，fw4guard 兜底）
-│   └── 30-campus-synrate.nft       # 聚合 LAN SYN 速率上限（v2.9.0 单条灰度，stateless limit）
+├── etc/nftables.d/10-campus-antidetect.nft  # 首次启动使用的防火墙规则
+├── etc/dnsmasq.d/90-campus-antidetect.conf  # 初始 DNS 配置
+├── etc/config/campus-antidetect     # 诊断中心配置
+├── etc/init.d/campus-antidetect     # 代理健康检查
+├── etc/init.d/campus-uaproxy        # 明文 HTTP 代理
+├── etc/hotplug.d/iface/60-campus-antidetect  # WAN DNS 变化时刷新
+├── usr/libexec/campus-antidetect/ctl  # 配置、回退和诊断
+├── www/luci-static/resources/view/campus-antidetect-v1.js  # LuCI 诊断页
 ├── etc/init.d/campus-portal         # 校园网认证服务
 ├── etc/config/campusauth            # 本机凭据与运行计划
 ├── usr/share/campus-portal/         # 门户协议、HTTP 会话与调度
@@ -246,6 +236,7 @@ files/
 ├── etc/nftables.d/40-wifi-lanonly.nft  # WiFi 仅内网：转发链拒绝带标记的外网流量
 ├── etc/hotplug.d/net/60-wifi-lanonly   # WiFi 网口重建后重新生成规则
 └── etc/uci-defaults/
+    ├── 87-campus-antidetect         # 初始化规则和服务
     ├── 88-wifi-lanonly              # WiFi 仅内网首刷：fw4 include、升级保留
     ├── 89-campus-fw4guard           # fw4 规则集自检：加载失败自动隔离 drop-in（保 LAN 永不死）
     ├── 90-remote-wol                # 远程开机首刷：配置权限并注册服务
@@ -317,8 +308,11 @@ files/
 | v2.16.1 | 增加校园网夜间暂停规则，按次日判断周末和节假日，支持校历补充日期和自定义恢复时间。 |
 | v2.16.2 | 修复默认请求被分配到手机门户的问题。登录前检查电脑模板，保留已有会话的下线功能。 |
 | v2.17.0 | 反检测体系全面升级（纯路由器全套反检测 + 未知检测排查）：①将 5 个静态 nft 规则文件合并为可配置控制引擎 `campus-antidetect`（`/etc/config/campus-antidetect` + `/usr/libexec/campus-antidetect/ctl`），修复旧规则未排除 `br-lan` 导致的 IP-ID 跳变与内网干扰，修复 IP-ID 改写未跳过分片包的问题；②新增 WAN 出向 SYN 的 TCP Timestamp 选项剥离（对抗多设备时钟偏移检测）、显式 LAN→WAN IPv6 转发阻断、强制关闭 `flow_offloading` / `flow_offloading_hw`、QUIC `reject` 毫秒级回退、公共 DoH 域名/443 IP 拦截及 Firefox/iCloud/DDR 金丝雀；③集成路由器上游加密 DNS（`https-dns-proxy`，默认阿里 DNS + 腾讯 DNSPod，校内例外域名如 `edu.cn` 随 WAN DHCP 自动直连，代理未就绪时自动回退普通 DNS 防断网）；④新增零外部依赖 Go 透明明文 HTTP User-Agent 改写守护进程 `campus-uaproxy`（交叉编译 `linux/mipsle`，支持 Keep-Alive/chunked、非 HTTP 自动零修改透传、绕过内网与认证 IP、尊重「WiFi 仅内网」、实时统计原始多系统 UA 分布，服务未运行时绝不写入 80 重定向）；⑤新增 LuCI「网络 → 防检测与诊断」页面（兼容/平衡/严格三档一键切换、分层开关、实时规则命中计数与漏网自检），所有规则写入前自动 `nft -c` 校验并在内核不支持可选特性时安全降级。Go 单测、控制脚本单测、`mipsle` 交叉编译与 CI 规则校验已覆盖，尚待 RM2100 真机与实际校园网验证。 |
+| v2.17.1 | 修复开机死锁、DNS 回退和防火墙重载失败，完善代理健康检查、分块上传、WiFi 仅内网隔离和 LuCI 诊断，新增回归测试。 |
 
 ## 源码回归验证
+
+诊断中心的本地测试包括 `go -C cmd/campus-uaproxy test ./...` 和 `python3 tests/test_campus_antidetect.py`。前者测试分块上传与本机 DNS 探测，后者覆盖服务启停、配置回滚、运行时恢复和 LuCI 提示。
 
 运行 `python3 tests/test_review_fixes.py` 检查启动脚本、规则保护和 MAC 页面，依赖 Python、Node.js、BusyBox ash 或 dash。校园网认证的协议、调度、RPC 和页面测试见[认证模块验证](docs/campus-portal.md#验证)。CI 还使用固件同版本的 ucode 运行原生测试。
 

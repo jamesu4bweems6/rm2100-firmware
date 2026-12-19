@@ -80,7 +80,9 @@ function buildDiagnostics(st) {
 	var rows = [];
 
 	// 1. 流卸载检查
-	if (rt.flow_offloading || rt.flow_offloading_hw) {
+	if (rt.fw_reload_pending) {
+		rows.push({ level: 'error', name: '防火墙与流卸载', summary: '重载未成功', detail: '当前规则和流卸载状态可能与已保存设置不一致，等待重试。' });
+	} else if (rt.flow_offloading || rt.flow_offloading_hw) {
 		rows.push({
 			level: 'error',
 			name: '软件/硬件流卸载',
@@ -92,7 +94,7 @@ function buildDiagnostics(st) {
 			level: 'ok',
 			name: '软件/硬件流卸载',
 			summary: '已关闭',
-			detail: '所有转发数据包均完整经过反检测规则链。'
+			detail: '防火墙配置中的软件和硬件流卸载均已关闭。'
 		});
 	}
 
@@ -126,12 +128,12 @@ function buildDiagnostics(st) {
 	var ipidLoaded = cnt.ipid_postrouting && cnt.ipid_postrouting.loaded;
 	if (!cfg.enabled) {
 		rows.push({ level: 'warn', name: 'L3/L4 网络与传输层', summary: '总开关已关闭', detail: '当前未启用任何防检测规则。' });
-	} else if (ttlLoaded && ipidLoaded) {
+	} else if ((ttlLoaded || cfg.ttl_mode === '0') && (ipidLoaded || cfg.ipid_mode === 'off')) {
 		rows.push({
 			level: tsLoaded || !cfg.tcpts_strip ? 'ok' : 'warn',
 			name: 'L3/L4 网络与传输层',
 			summary: '已生效（TTL=' + cfg.ttl_mode + '，IP-ID=' + cfg.ipid_mode + '）',
-			detail: 'TTL 命中 ' + (cnt.ttl_postrouting.packets || 0) + ' 包，TCP-TS 剥离命中 ' + ((cnt.tcpts_strip && cnt.tcpts_strip.packets) || 0) + ' 包，IP-ID 命中 ' + (cnt.ipid_postrouting.packets || 0) + ' 包。'
+			detail: 'TTL 命中 ' + ((cnt.ttl_postrouting && cnt.ttl_postrouting.packets) || 0) + ' 包，TCP-TS 剥离命中 ' + ((cnt.tcpts_strip && cnt.tcpts_strip.packets) || 0) + ' 包，IP-ID 命中 ' + ((cnt.ipid_postrouting && cnt.ipid_postrouting.packets) || 0) + ' 包。'
 		});
 	} else {
 		rows.push({
@@ -143,15 +145,17 @@ function buildDiagnostics(st) {
 	}
 
 	// 4. 明文 HTTP UA 改写
-	if (!cfg.enabled || !cfg.ua_rewrite) {
+	var uaRedirect = cnt.uaproxy_redirect && cnt.uaproxy_redirect.loaded;
+	if (uaRedirect && !rt.uaproxy_running) {
+		rows.push({ level: 'error', name: '明文 HTTP UA 改写', summary: '重定向仍在，代理未监听', detail: '明文 HTTP 可能暂时中断，请检查防火墙重载状态。' });
+	} else if (!cfg.enabled || !cfg.ua_rewrite) {
 		rows.push({ level: 'muted', name: '明文 HTTP UA 改写', summary: '未开启', detail: '未拦截明文 HTTP 请求头，多系统手机/电脑 App 仍会暴露各自 User-Agent。' });
 	} else if (!rt.uaproxy_installed) {
-		rows.push({ level: 'error', name: '明文 HTTP UA 改写', summary: '缺少程序', detail: '未找到 /usr/sbin/campus-uaproxy，请刷入完整 v2.17.0 固件。' });
+		rows.push({ level: 'error', name: '明文 HTTP UA 改写', summary: '缺少程序', detail: '未找到 /usr/sbin/campus-uaproxy，请刷入完整 v2.17.1 固件。' });
 	} else if (!rt.uaproxy_running) {
 		rows.push({ level: 'warn', name: '明文 HTTP UA 改写', summary: '进程未运行（已自动跳过重定向防断流）', detail: '请点击「立即重新应用」拉起 campus-uaproxy。' });
 	} else {
 		var us = rt.uaproxy_stats || {};
-		var uaRedirect = cnt.uaproxy_redirect && cnt.uaproxy_redirect.loaded;
 		rows.push({
 			level: uaRedirect ? 'ok' : 'warn',
 			name: '明文 HTTP UA 改写',
@@ -161,7 +165,9 @@ function buildDiagnostics(st) {
 	}
 
 	// 5. DNS 与上游 DoH
-	if (!cfg.enabled || !cfg.upstream_doh) {
+	if (rt.dns_reload_pending || (rt.dnsmasq_noresolv && !rt.doh_healthy)) {
+		rows.push({ level: 'error', name: 'DNS 与上游加密 DoH', summary: 'DNS 上游未确认可用', detail: '请检查 dnsmasq 配置和代理状态，普通 DNS 回退尚未确认。' });
+	} else if (!cfg.enabled || !cfg.upstream_doh) {
 		rows.push({
 			level: cfg.doh_block ? 'ok' : 'warn',
 			name: 'DNS 与上游加密 DoH',
@@ -170,7 +176,7 @@ function buildDiagnostics(st) {
 		});
 	} else if (!rt.doh_installed) {
 		rows.push({ level: 'warn', name: 'DNS 与上游加密 DoH', summary: '未安装 https-dns-proxy', detail: '已回退普通上游 DNS 以防断网。' });
-	} else if (rt.doh_running && rt.dnsmasq_noresolv) {
+	} else if (rt.doh_healthy && rt.dnsmasq_noresolv) {
 		rows.push({
 			level: 'ok',
 			name: 'DNS 与上游加密 DoH',
@@ -181,14 +187,14 @@ function buildDiagnostics(st) {
 		rows.push({
 			level: 'warn',
 			name: 'DNS 与上游加密 DoH',
-			summary: '代理未就绪（已安全回退普通 DNS）',
-			detail: 'https-dns-proxy 尚未运行或 dnsmasq 未切换 noresolv，请点「立即重新应用」。'
+			summary: 'DoH 暂不可用，使用普通 DNS',
+			detail: '后台会定期检查本地代理，解析恢复后自动切回。'
 		});
 	}
 
 	// 6. 门户与终端
 	var clients = st.clients || [];
-	var portalLevel = (st.portal && st.portal.state === 'cooldown') ? 'error' : 'ok';
+	var portalLevel = !st.portal ? 'warn' : (st.portal.state === 'cooldown' ? 'error' : 'ok');
 	rows.push({
 		level: portalLevel,
 		name: '在线终端与认证状态',
@@ -486,7 +492,7 @@ return view.extend({
 		return E([], [
 			E('h2', { 'name': 'content' }, [ '校园网防检测与诊断' ]),
 			E('div', { 'class': 'cbi-map-descr' }, [
-				'统一管理绕过多设备数量限制所需的网络层（TTL/IP-ID/DSCP/IPv6）、传输层（TCP Timestamp 剥离/MSS/SYN 限速）、DNS（53 劫持/DoH 阻断/上游加密 DoH）及应用层（明文 HTTP User-Agent 透明改写）对策。所有规则写入前均自动执行 nft/dnsmasq 校验，失败时安全降级，绝不拖垮局域网。'
+				'统一管理防火墙、DNS 和明文 HTTP 代理。后台每轮间隔 15 秒检查本地代理，故障时可能出现短暂中断。DoH 无法解析时会尝试恢复普通 WAN DNS，期间上游查询可能使用明文。'
 			]),
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, [ '实时漏网自检与运行状态' ]),
