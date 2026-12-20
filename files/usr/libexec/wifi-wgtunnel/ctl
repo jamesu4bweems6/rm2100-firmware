@@ -17,6 +17,7 @@
 #   ctl configure key=val [...]     校验并保存 WireGuard 参数，同步网络与防火墙规则
 #   ctl set <SSID> <1|0>            为指定 SSID 开启/关闭走加密隧道并立即生效
 #   ctl apply [--boot]              同步网络接口、防火墙区域与 nftables 规则
+#   ctl watch                       procd 在无线接口未就绪时重试
 #   ctl test                        经 wgtunnel 探测隧道内 DNS 连通性与延迟
 #   ctl refresh-endpoint            WAN 恢复后为域名型 Endpoint 重刷新握手
 #   ctl render-bridge [--sample]    输出网桥 nftables 规则
@@ -33,6 +34,8 @@ FIREWALL_INIT=${WIFI_WGT_FIREWALL_INIT:-/etc/init.d/firewall}
 CFG_FILE=${WIFI_WGT_CFG_FILE:-/etc/config/wifi-wgtunnel}
 
 MARK=0x10000000
+# 尚未识别的无线接口单独标记，不使用隧道路由表，避免把其他 SSID 误送进隧道。
+PENDING_MARK=0x08000000
 WG_IF=wgtunnel
 WGT_CHAINS='wifi_wgtunnel_dns_dnat wifi_wgtunnel_killswitch wifi_wgtunnel_proxy_input'
 TAB=$(printf '\t')
@@ -123,7 +126,7 @@ load_cfg() {
 	TUNNEL_DNS='223.5.5.5'
 	TABLE_ID=210
 
-	show_out=$(uci -q show wifi-wgtunnel.main 2>/dev/null)
+	show_out=$(uci -q show wifi-wgtunnel.main 2>/dev/null) || return 3
 	if [ -n "$show_out" ]; then
 		while IFS= read -r line; do
 			case "$line" in
@@ -175,15 +178,21 @@ derive_public_key() {
 	printf '%s\n' "$PRIVATE_KEY" | wg pubkey 2>/dev/null
 }
 
-# 当前所有 AP 网口：输出「网口<TAB>SSID」；SSID 还读不到（WiFi 正在启动）时输出空 SSID
+# 每次应用只取一次快照。查询失败、模式未知和 SSID 未就绪都保留网口记录。
 ap_ifaces() {
 	for dir in "$NET"/*; do
 		[ -d "$dir/phy80211" ] || continue
 		ifn=${dir##*/}
 		case "$ifn" in *[!A-Za-z0-9._-]*) continue ;; esac
-		info=$(iwinfo "$ifn" info 2>/dev/null) || continue
-		printf '%s\n' "$info" | grep -q 'Mode: Master' || continue
-		ssid=$(printf '%s\n' "$info" | sed -n '1s/^[^ ]*  *ESSID: "\(.*\)"$/\1/p')
+		info=$(iwinfo "$ifn" info 2>/dev/null) || info=''
+		case "$info" in
+			*'Mode: Master'*) ssid=$(printf '%s\n' "$info" | sed -n '1s/^[^ ]*  *ESSID: "\(.*\)"$/\1/p') ;;
+			*'Mode: Unknown'*|*'Mode: unknown'*) ssid='' ;;
+			*'Mode: '*)
+				[ "$1" = --plan ] && printf '%s\t\tother\n' "$ifn"
+				continue ;;
+			*) ssid='' ;;
+		esac
 		printf '%s\t%s\n' "$ifn" "$ssid"
 	done
 }
@@ -211,31 +220,101 @@ configured_ssids() {
 		}'
 }
 
-render_bridge() {
-	sample=0
-	[ "$1" = "--sample" ] && sample=1
-	load_cfg
+# 将本次快照和上次已确认的接口归属合并。只保留当前仍选中的 SSID。
+# 重新启动后如果缓存不存在，不能仅凭旧接口名认定 SSID，将其暂时隔离。
+ap_plan() {
+	ap_ifaces --plan | awk -F "$TAB" -v list="$LIST" -v cache="$RUN_DIR/ap.map" -v rules="$BRIDGE_NFT" '
+		BEGIN {
+			while ((getline line < list) > 0) selected["#" line] = 1
+			close(list)
+			while ((getline line < cache) > 0) {
+				split(line, pair)
+				previous[pair[1]] = pair[2]
+			}
+			close(cache)
+			while ((getline line < rules) > 0) {
+				if (line !~ /iifname .*wifi-wgtunnel: (mark Wi-Fi ingress|pending SSID)/) continue
+				n = split(line, quoted, "\"")
+				for (i = 2; i < n-1; i += 2)
+					if (quoted[i] ~ /^[A-Za-z0-9._-]+$/) old[quoted[i]] = 1
+			}
+			close(rules)
+		}
+		{
+			seen[$1] = 1
+			if ($3 == "other") next
+			if ($2 == "") { unknown[$1] = 1; next }
+			if (!selected["#" $2]) next
+			if ("#" previous[$1] != "#" $2) replacements["#" $2]++
+			print $1 "\tmark\t" $2
+		}
+		END {
+			for (dev in old) {
+				if (seen[dev]) continue
+				id = "#" previous[dev]
+				if (previous[dev] != "" && !selected[id]) continue
+				if (replacements[id] > 0) { replacements[id]--; continue }
+				unknown[dev] = 1
+			}
+			for (dev in unknown) {
+				if (old[dev] && previous[dev] != "" && selected["#" previous[dev]])
+					print dev "\tkeep\t" previous[dev]
+				else
+					print dev "\thold"
+			}
+			if (NR == 0) print "-\twait"
+		}' | LC_ALL=C sort
+}
 
+render_bridge() {
 	echo '# 由 /usr/libexec/wifi-wgtunnel/ctl 生成，请勿手动修改'
 	echo 'table bridge wifi_wgtunnel'
 	echo 'delete table bridge wifi_wgtunnel'
 
-	if [ "$sample" = 1 ]; then
+	pending_names=''
+	if [ "$1" = "--sample" ]; then
 		names='"phy0-ap0", "phy1-ap0"'
+		pending_names='"phy1-ap1"'
 	else
-		[ "$ENABLED" = "1" ] && config_ready || return 0
-		names=$(ap_ifaces | while IFS="$TAB" read -r ifn ssid; do
-			is_listed_in "$LIST" "$ssid" && printf '"%s", ' "$ifn"
-		done)
-		names=${names%, }
+		[ "$ENABLED" = 1 ] && [ -s "$LIST" ] && config_ready || return 0
+		names=''
+		plan=$(ap_plan) || return 1
+		while IFS="$TAB" read -r ifn action ssid; do
+			[ -n "$ifn" ] || continue
+			[ "$action" = mark ] || wifi_not_ready=1
+			[ "$action" = wait ] && continue
+			if [ "$action" = hold ]; then
+				if [ "$KILLSWITCH" = 1 ]; then
+					pending_names="${pending_names:+$pending_names, }\"$ifn\""
+				fi
+				continue
+			fi
+			if [ -n "$tmp_map" ]; then
+				printf '%s\t%s\n' "$ifn" "$ssid" >> "$tmp_map" || return 1
+			fi
+			names="${names:+$names, }\"$ifn\""
+		done <<EOF
+$plan
+EOF
 	fi
 
-	[ -n "$names" ] || return 0
+	[ -n "$names$pending_names" ] || return 0
 	cat <<EOF
 table bridge wifi_wgtunnel {
 	chain prerouting {
 		type filter hook prerouting priority -200; policy accept;
+EOF
+	if [ -n "$names" ]; then
+		cat <<EOF
 		iifname { $names } meta mark set meta mark | $MARK counter comment "wifi-wgtunnel: mark Wi-Fi ingress"
+EOF
+	fi
+	if [ -n "$pending_names" ]; then
+		cat <<EOF
+		iifname { $pending_names } meta mark set meta mark | $PENDING_MARK counter comment "wifi-wgtunnel: pending SSID"
+EOF
+	fi
+	cat <<EOF
 	}
 }
 EOF
@@ -244,7 +323,6 @@ EOF
 render_inet() {
 	force=0
 	[ "$1" = "--force" ] && force=1
-	load_cfg
 
 	echo '# 由 /usr/libexec/wifi-wgtunnel/ctl 生成，请勿手动修改'
 	if [ "$force" != 1 ]; then
@@ -268,6 +346,7 @@ chain wifi_wgtunnel_killswitch {
 EOF
 	if [ "$KILLSWITCH" = "1" ] || [ "$force" = 1 ]; then
 		cat <<EOF
+	iifname "br-lan" meta mark & $PENDING_MARK != 0 oifname != "br-lan" counter reject with icmpx type admin-prohibited comment "wifi-wgtunnel: wait for SSID"
 	meta mark & $MARK != 0 oifname != "br-lan" oifname != "$WG_IF" counter reject with icmpx type admin-prohibited comment "wifi-wgtunnel: kill-switch block WAN leak"
 EOF
 	fi
@@ -277,7 +356,10 @@ EOF
 
 chain wifi_wgtunnel_proxy_input {
 	type filter hook input priority filter - 19; policy accept;
-	iifname "br-lan" meta mark & $MARK != 0 ct mark & 0x20000000 != 0 meta l4proto tcp counter reject with tcp reset comment "wifi-wgtunnel: close old uaproxy connections"
+	# 已由 conntrack 定向到本机的旧 DNS 会话不再经过 DNAT。让客户端重建连接。
+	iifname "br-lan" meta mark & 0x40000000 == 0 meta mark & 0x18000000 != 0 udp dport 53 counter reject with icmpx type port-unreachable comment "wifi-wgtunnel: reject local UDP DNS"
+	iifname "br-lan" meta mark & 0x40000000 == 0 meta mark & 0x18000000 != 0 tcp dport 53 counter reject with tcp reset comment "wifi-wgtunnel: reset local TCP DNS"
+	iifname "br-lan" meta mark & 0x18000000 != 0 ct mark & 0x20000000 != 0 meta l4proto tcp counter reject with tcp reset comment "wifi-wgtunnel: close old uaproxy connections"
 }
 EOF
 }
@@ -289,34 +371,89 @@ publish_file() (
 	return 1
 )
 
-ensure_fw_include() {
-	if [ "$(uci -q get firewall.wifi_wgtunnel 2>/dev/null)" = include ] &&
-	   [ "$(uci -q get firewall.wifi_wgtunnel.path 2>/dev/null)" = "$BRIDGE_NFT" ]; then
-		return 1
+# description 是可编辑的展示字段。只认控制器在新建网络段时写入的专用标识。
+# 遗留配置没有标识时一律不自动接管。单个 Peer 丢失不影响其余受管段的清理。
+owns_network() (
+	for suffix in '' _peer _default _mark; do
+		[ "$(uci -q get "network.$WG_IF$suffix.managed_by")" = wifi-wgtunnel ] && return 0
+	done
+	return 1
+)
+
+check_ownership() (
+	owned=0
+	owns_network && owned=1
+	for section in network.$WG_IF network.${WG_IF}_peer network.${WG_IF}_default network.${WG_IF}_mark \
+			firewall.$WG_IF firewall.lan_$WG_IF firewall.wifi_wgtunnel; do
+		kind=$(uci -q get "$section") || continue
+		if [ "${section%%.*}" = network ] &&
+		   [ "$(uci -q get "$section.managed_by")" != wifi-wgtunnel ]; then
+			echo "同名配置 $section 缺少本模块的管理标识，已取消操作" >&2
+			return 3
+		fi
+		case "$owned:$section:$kind" in
+			"1:network.$WG_IF:interface")
+				[ "$(uci -q get "$section.proto")" = wireguard ] && continue ;;
+			"1:network.${WG_IF}_peer:wireguard_$WG_IF") continue ;;
+			"1:network.${WG_IF}_default:route")
+				[ "$(uci -q get "$section.interface")" = "$WG_IF" ] &&
+					[ "$(uci -q get "$section.target")" = '0.0.0.0/0' ] && continue ;;
+			"1:network.${WG_IF}_mark:rule")
+				[ "$(uci -q get "$section.mark")" = "$MARK/$MARK" ] && continue ;;
+			"1:firewall.$WG_IF:zone")
+				[ "$(uci -q get "$section.name")" = "$WG_IF" ] &&
+					[ "$(uci -q get "$section.device")" = "$WG_IF" ] &&
+					[ "$(uci -q get "$section.network")" = "$WG_IF" ] &&
+					[ "$(uci -q get "$section.input")" = REJECT ] &&
+					[ "$(uci -q get "$section.output")" = ACCEPT ] &&
+					[ "$(uci -q get "$section.forward")" = REJECT ] &&
+					[ "$(uci -q get "$section.masq")" = 1 ] &&
+					[ "$(uci -q get "$section.mtu_fix")" = 1 ] && continue ;;
+			"1:firewall.lan_$WG_IF:forwarding")
+				[ "$(uci -q get "$section.src")" = lan ] &&
+					[ "$(uci -q get "$section.dest")" = "$WG_IF" ] && continue ;;
+			*:firewall.wifi_wgtunnel:include)
+				[ "$(uci -q get "$section.path")" = "$BRIDGE_NFT" ] &&
+					[ "$(uci -q get "$section.type")" = nftables ] &&
+					[ "$(uci -q get "$section.position")" = ruleset-append ] && continue ;;
+		esac
+		echo "同名配置 $section 不属于 WiFi 加密隧道，已取消操作" >&2
+		return 3
+	done
+	return 0
+)
+
+sync_network_uci() {
+	NET_CHANGED=0
+	FW_CHANGED=0
+	if [ "$ENABLED" != 1 ]; then
+		owns_network || return 0
+	else
+		config_ready || return 3
 	fi
-	uci -q batch <<EOF
+	check_ownership || return 3
+	net_chg=0
+	fw_chg=0
+	if ! uci -q get firewall.wifi_wgtunnel >/dev/null 2>&1; then
+		uci -q batch <<EOF || { uci -q revert firewall; return 3; }
 set firewall.wifi_wgtunnel=include
 set firewall.wifi_wgtunnel.type='nftables'
 set firewall.wifi_wgtunnel.path='$BRIDGE_NFT'
 set firewall.wifi_wgtunnel.position='ruleset-append'
-commit firewall
 EOF
-	return 0
-}
+		uci -q commit firewall || { uci -q revert firewall; return 3; }
+		fw_chg=1
+	fi
 
-sync_network_uci() {
-	load_cfg
-	net_chg=0
-	fw_chg=0
-	ensure_fw_include && fw_chg=1
-
-	if [ "$ENABLED" = "1" ] && config_ready; then
+	if [ "$ENABLED" = "1" ]; then
 		want_net="proto=wireguard|key=$PRIVATE_KEY|addr=$ADDRESS|mtu=$MTU|peer=$PEER_PUBLIC_KEY|psk=$PRESHARED_KEY|host=$ENDPOINT_HOST|port=$ENDPOINT_PORT|ka=$KEEPALIVE|tbl=$TABLE_ID"
 		cur_net="proto=$(uci -q get network.$WG_IF.proto)|key=$(uci -q get network.$WG_IF.private_key)|addr=$(uci -q get network.$WG_IF.addresses)|mtu=$(uci -q get network.$WG_IF.mtu)|peer=$(uci -q get network.${WG_IF}_peer.public_key)|psk=$(uci -q get network.${WG_IF}_peer.preshared_key)|host=$(uci -q get network.${WG_IF}_peer.endpoint_host)|port=$(uci -q get network.${WG_IF}_peer.endpoint_port)|ka=$(uci -q get network.${WG_IF}_peer.persistent_keepalive)|tbl=$(uci -q get network.${WG_IF}_mark.lookup)"
 		if [ "$want_net" != "$cur_net" ] || [ "$(uci -q get network.$WG_IF.auto)" != "1" ] ||
 		   [ "$(uci -q get network.${WG_IF}_default.table)" != "$TABLE_ID" ]; then
-			uci -q batch <<EOF
+			[ "$is_boot" = 1 ] || : > "$RUN_DIR/net.pending" || return 3
+			uci -q batch <<EOF || { uci -q revert network; return 3; }
 set network.$WG_IF=interface
+set network.$WG_IF.managed_by='wifi-wgtunnel'
 set network.$WG_IF.proto='wireguard'
 set network.$WG_IF.private_key='$PRIVATE_KEY'
 delete network.$WG_IF.addresses
@@ -326,6 +463,7 @@ set network.$WG_IF.defaultroute='0'
 set network.$WG_IF.peerdns='0'
 set network.$WG_IF.auto='1'
 set network.${WG_IF}_peer=wireguard_$WG_IF
+set network.${WG_IF}_peer.managed_by='wifi-wgtunnel'
 set network.${WG_IF}_peer.description='wifi-wgtunnel'
 set network.${WG_IF}_peer.public_key='$PEER_PUBLIC_KEY'
 delete network.${WG_IF}_peer.allowed_ips
@@ -335,27 +473,28 @@ set network.${WG_IF}_peer.endpoint_host='$ENDPOINT_HOST'
 set network.${WG_IF}_peer.endpoint_port='$ENDPOINT_PORT'
 set network.${WG_IF}_peer.persistent_keepalive='$KEEPALIVE'
 set network.${WG_IF}_default=route
+set network.${WG_IF}_default.managed_by='wifi-wgtunnel'
 set network.${WG_IF}_default.interface='$WG_IF'
 set network.${WG_IF}_default.target='0.0.0.0/0'
 set network.${WG_IF}_default.table='$TABLE_ID'
 set network.${WG_IF}_mark=rule
+set network.${WG_IF}_mark.managed_by='wifi-wgtunnel'
 set network.${WG_IF}_mark.mark='$MARK/$MARK'
 set network.${WG_IF}_mark.lookup='$TABLE_ID'
 set network.${WG_IF}_mark.priority='100'
 EOF
 			if [ -n "$PRESHARED_KEY" ]; then
-				uci -q set "network.${WG_IF}_peer.preshared_key=$PRESHARED_KEY"
-			else
-				uci -q delete "network.${WG_IF}_peer.preshared_key" 2>/dev/null
+				uci -q set "network.${WG_IF}_peer.preshared_key=$PRESHARED_KEY" || { uci -q revert network; return 3; }
+			elif uci -q get "network.${WG_IF}_peer.preshared_key" >/dev/null; then
+				uci -q delete "network.${WG_IF}_peer.preshared_key" || { uci -q revert network; return 3; }
 			fi
-			uci -q commit network || return 3
+			uci -q commit network || { uci -q revert network; return 3; }
 			net_chg=1
 		fi
 
 		if [ "$(uci -q get firewall.$WG_IF 2>/dev/null)" != zone ] ||
-		   [ "$(uci -q get firewall.$WG_IF.device 2>/dev/null)" != "$WG_IF" ] ||
 		   [ "$(uci -q get firewall.lan_$WG_IF 2>/dev/null)" != forwarding ]; then
-			uci -q batch <<EOF
+			uci -q batch <<EOF || { uci -q revert firewall; return 3; }
 set firewall.$WG_IF=zone
 set firewall.$WG_IF.name='$WG_IF'
 delete firewall.$WG_IF.network
@@ -370,32 +509,24 @@ set firewall.$WG_IF.mtu_fix='1'
 set firewall.lan_$WG_IF=forwarding
 set firewall.lan_$WG_IF.src='lan'
 set firewall.lan_$WG_IF.dest='$WG_IF'
-commit firewall
 EOF
+			uci -q commit firewall || { uci -q revert firewall; return 3; }
 			fw_chg=1
 		fi
 	else
-		if uci -q get "network.$WG_IF" >/dev/null 2>&1 ||
-		   uci -q get "network.${WG_IF}_mark" >/dev/null 2>&1 ||
-		   uci -q get "network.${WG_IF}_default" >/dev/null 2>&1; then
-			uci -q batch <<EOF
-delete network.$WG_IF
-delete network.${WG_IF}_peer
-delete network.${WG_IF}_default
-delete network.${WG_IF}_mark
-commit network
-EOF
-			net_chg=1
-		fi
-		if uci -q get "firewall.$WG_IF" >/dev/null 2>&1 ||
-		   uci -q get "firewall.lan_$WG_IF" >/dev/null 2>&1; then
-			uci -q batch <<EOF
-delete firewall.$WG_IF
-delete firewall.lan_$WG_IF
-commit firewall
-EOF
+		# 管理标识在 network 包内，必须最后移除，否则 firewall 提交失败后无法恢复。
+		for section in firewall.$WG_IF firewall.lan_$WG_IF; do
+			uci -q get "$section" >/dev/null || continue
+			uci -q delete "$section" || { uci -q revert firewall; return 3; }
 			fw_chg=1
-		fi
+		done
+		[ "$fw_chg" = 0 ] || uci -q commit firewall || { uci -q revert firewall; return 3; }
+		for section in network.$WG_IF network.${WG_IF}_peer network.${WG_IF}_default network.${WG_IF}_mark; do
+			uci -q get "$section" >/dev/null || continue
+			uci -q delete "$section" || { uci -q revert network; return 3; }
+		done
+		uci -q commit network || { uci -q revert network; return 3; }
+		net_chg=1
 	fi
 
 	NET_CHANGED=$net_chg
@@ -428,94 +559,206 @@ prune_stale_inet() {
 	done
 }
 
-apply_all() {
-	is_boot=0
-	[ "$1" = "--boot" ] && is_boot=1
-	load_cfg
-	mkdir -p "$RUN_DIR" "$(dirname "$BRIDGE_NFT")" "$(dirname "$INET_NFT")" || return 1
+restore_rule() {
+	if [ -f "$1" ]; then publish_file "$1" "$2"; else rm -f "$2"; fi
+}
 
-	sync_network_uci || return $?
+# nft 输出会改变集合顺序、地址族写法并加入计数。按规则用途、接口和 DNS 目的地核对。
+rule_inventory() {
+	awk '
+		/^[[:space:]]*chain / { chain = $2 }
+		/comment "wifi-wgtunnel: / {
+			n = split($0, fields, "\"")
+			tag = fields[n-1]
+			if (tag == "wifi-wgtunnel: mark Wi-Fi ingress" || tag == "wifi-wgtunnel: pending SSID") {
+				if (!/iifname / || !/mark set/) next
+				if (tag ~ /pending/ && !/0x0*8000000 /) next
+				if (tag ~ /ingress/ && !/0x10000000 /) next
+				for (i = 2; i < n-1; i += 2) print chain, tag, fields[i]
+			} else if (chain == "wifi_wgtunnel_dns_dnat") {
+				if (!/dnat /) next
+				dest = $0
+				sub(/.*dnat (ip )?to /, "", dest)
+				sub(/[: ].*/, "", dest)
+				print chain, tag, dest
+			} else {
+				print chain, tag, (/reject/ ? "reject" : "count")
+			}
+		}' | LC_ALL=C sort
+}
 
-	fw_need_reload=$FW_CHANGED
-	rc=0
+firewall_matches() (
+	inet_live=$(nft list table inet fw4 2>/dev/null) || return 1
+	bridge_live=$(nft list table bridge wifi_wgtunnel 2>/dev/null) || bridge_live=''
+	actual=$(printf '%s\n%s\n' "$inet_live" "$bridge_live" | rule_inventory)
+	[ "$expected" = "$actual" ] || return 1
+	# 即使没有选中 SSID，启用后也必须有对应的源 NAT。空链不算加载成功。
+	if [ "$ENABLED" = 1 ] || [ "$NET_CHANGED" = 1 ] || [ -f "$RUN_DIR/net.pending" ]; then
+		has_nat=$(printf '%s\n' "$inet_live" | awk '
+			/^[[:space:]]*chain / { zone = ($2 == "srcnat_wgtunnel") }
+			zone && /masquerade/ { found = 1 }
+			END { print found + 0 }')
+		[ "$has_nat" = "$ENABLED" ] || return 1
+	fi
+	return 0
+)
 
-	# 1) 渲染并校验 inet drop-in 规则（DNS DNAT + Kill-Switch + 清理旧代理连接）
-	tmp_inet="$RUN_DIR/inet.nft"
-	render_inet > "$tmp_inet" || { rm -f "$tmp_inet"; return 1; }
-	if ! cmp -s "$tmp_inet" "$INET_NFT" 2>/dev/null; then
-		if command -v nft >/dev/null 2>&1 && ! validate_inet_nft "$tmp_inet"; then
-			log 'inet 规则校验失败，保留现有规则'
-			rm -f "$tmp_inet"
+# 两份规则必须一起通过校验。重载失败时保留旧文件，UCI 单独变更也要能重试。
+apply_firewall() (
+	old_inet="$RUN_DIR/inet.previous"
+	old_br="$RUN_DIR/bridge.previous"
+	expected=$(cat "$tmp_inet" "$tmp_br" | rule_inventory)
+	if [ "$inet_changed" = 1 ] || [ "$br_changed" = 1 ] || [ "$FW_CHANGED" = 1 ] ||
+	   [ -f "$RUN_DIR/fw.pending" ] || { [ "$is_boot" = 0 ] && ! firewall_matches; }; then
+		[ "$is_boot" = 1 ] || : > "$RUN_DIR/fw.pending" || return 1
+		rm -f "$old_inet" "$old_br" || return 1
+		[ ! -f "$INET_NFT" ] || cp "$INET_NFT" "$old_inet" || return 1
+		[ ! -f "$BRIDGE_NFT" ] || cp "$BRIDGE_NFT" "$old_br" || return 1
+		if { [ "$inet_changed" = 0 ] || publish_file "$tmp_inet" "$INET_NFT"; } &&
+		   { [ "$br_changed" = 0 ] || publish_file "$tmp_br" "$BRIDGE_NFT"; } &&
+		   { [ "$is_boot" = 1 ] || fw4 -q reload >/dev/null 2>&1 || "$FIREWALL_INIT" reload >/dev/null 2>&1; } &&
+		   { [ "$is_boot" = 1 ] || firewall_matches; }; then
+			rm -f "$old_inet" "$old_br"
+			[ "$is_boot" = 1 ] || rm -f "$RUN_DIR/fw.pending"
+		else
+			[ "$inet_changed" = 0 ] || restore_rule "$old_inet" "$INET_NFT" || log '恢复 inet 规则失败'
+			[ "$br_changed" = 0 ] || restore_rule "$old_br" "$BRIDGE_NFT" || log '恢复网桥规则失败'
+			log '防火墙规则更新失败，等待重试'
+			echo '防火墙规则未生效，请检查日志后重新应用' >&2
 			return 3
 		fi
-		publish_file "$tmp_inet" "$INET_NFT" || { rm -f "$tmp_inet"; return 1; }
-		fw_need_reload=1
 	fi
-	rm -f "$tmp_inet"
+	[ "$is_boot" = 1 ] || prune_stale_inet
+	return 0
+)
 
-	# 2) 渲染并校验网桥标记规则；若 Wi-Fi 网口刚启动还读不到 SSID，保留旧网桥规则待 hotplug 重试
+# ifup 只提交 netifd 请求。用内核实际 Peer 验证接口切换，不能拿旧握手当作切换成功。
+wait_network() (
+	if [ "$ENABLED" = 1 ]; then
+		public=$(derive_public_key)
+		[ -n "$public" ] || return 1
+	fi
+	for attempt in 0 1 2 3; do
+		[ "$attempt" = 0 ] || sleep 1
+		if [ "$ENABLED" != 1 ]; then
+			[ -d "$NET/$WG_IF" ] || return 0
+			continue
+		fi
+		[ -d "$NET/$WG_IF" ] || continue
+		[ "$(wg show "$WG_IF" public-key 2>/dev/null)" = "$public" ] || continue
+		peer=$(wg show "$WG_IF" endpoints 2>/dev/null) || continue
+		[ "${peer%%"$TAB"*}" = "$PEER_PUBLIC_KEY" ] || continue
+		ep=${peer#*"$TAB"}
+		[ "${ep##*:}" = "$ENDPOINT_PORT" ] || continue
+		if is_ipv4 "$ENDPOINT_HOST"; then
+			[ "$ep" = "$ENDPOINT_HOST:$ENDPOINT_PORT" ] || continue
+		fi
+		return 0
+	done
+	echo '接口仍未切换至新配置，请检查网络日志并重新应用' >&2
+	return 3
+)
+
+apply_all() (
+	is_boot=0
+	[ "$1" = "--boot" ] && is_boot=1
+	load_cfg || return 3
+	mkdir -p "$RUN_DIR" "$(dirname "$BRIDGE_NFT")" "$(dirname "$INET_NFT")" || return 1
+	tmp_inet="$RUN_DIR/inet.nft"
+	tmp_br="$RUN_DIR/bridge.nft"
+	tmp_map="$RUN_DIR/ap.next"
+	: > "$tmp_map" || return 1
+	trap 'rm -f "$tmp_inet" "$tmp_br" "$tmp_map"' EXIT
+
 	wifi_not_ready=0
-	if [ "$ENABLED" = "1" ] && config_ready && ap_ifaces | grep -q "${TAB}\$"; then
-		wifi_not_ready=1
-		log '有 WiFi 网口尚未就绪，暂不更新网桥标记规则'
-	else
-		tmp_br="$RUN_DIR/bridge.nft"
-		render_bridge > "$tmp_br" || { rm -f "$tmp_br"; return 1; }
-		if ! cmp -s "$tmp_br" "$BRIDGE_NFT" 2>/dev/null; then
-			if command -v nft >/dev/null 2>&1 && ! nft -c -f "$tmp_br" >/dev/null 2>&1; then
-				log '网桥规则校验失败（缺少 kmod-nft-bridge？），未启用 WiFi 加密隧道标记'
-				echo '# wifi-wgtunnel：网桥规则校验失败（缺少 kmod-nft-bridge？），未启用' > "$tmp_br"
-				rc=3
-			fi
-			publish_file "$tmp_br" "$BRIDGE_NFT" || { rm -f "$tmp_br"; return 1; }
-			fw_need_reload=1
-		fi
-		rm -f "$tmp_br"
+	render_inet > "$tmp_inet" && render_bridge > "$tmp_br" || return 1
+	if [ "$wifi_not_ready" = 1 ]; then
+		: > "$RUN_DIR/wifi.pending" || return 1
+	fi
+	inet_changed=0
+	br_changed=0
+	if ! cmp -s "$tmp_inet" "$INET_NFT" 2>/dev/null; then
+		validate_inet_nft "$tmp_inet" || { echo 'inet 规则校验失败，保留现有规则' >&2; return 3; }
+		inet_changed=1
+	fi
+	if ! cmp -s "$tmp_br" "$BRIDGE_NFT" 2>/dev/null; then
+		nft -c -f "$tmp_br" >/dev/null 2>&1 || { echo '网桥规则校验失败，保留现有规则' >&2; return 3; }
+		br_changed=1
 	fi
 
-	# 3) 非首刷阶段同步 netifd 与 fw4
+	sync_network_uci || return $?
+	# 先装好保护规则，即使随后 netifd 拉起接口失败，也不能丢掉已选 WiFi 的标记。
+	if [ "$is_boot" = 0 ] && [ "$NET_CHANGED" = 1 ]; then
+		: > "$RUN_DIR/net.pending" || return 1
+	fi
+	apply_firewall || return $?
+	mv -f "$tmp_map" "$RUN_DIR/ap.map" || return 1
+	[ "$wifi_not_ready" = 1 ] || rm -f "$RUN_DIR/wifi.pending"
 	if [ "$is_boot" = 0 ]; then
-		if [ "$NET_CHANGED" = 1 ]; then
-			if [ "$ENABLED" != "1" ] || ! config_ready; then
-				command -v ifdown >/dev/null 2>&1 && ifdown "$WG_IF" >/dev/null 2>&1 || true
+		if [ -f "$RUN_DIR/net.pending" ]; then
+			if [ "$ENABLED" != 1 ] && [ "$NET_CHANGED" = 1 ] && [ -d "$NET/$WG_IF" ]; then
+				ifdown "$WG_IF" >/dev/null 2>&1 || return 3
 			fi
-			if command -v ubus >/dev/null 2>&1; then
-				ubus call network reload >/dev/null 2>&1 || true
-			fi
-			if [ "$ENABLED" = "1" ] && config_ready && command -v ifup >/dev/null 2>&1; then
-				ifup "$WG_IF" >/dev/null 2>&1 || true
-			fi
-		elif [ "$ENABLED" = "1" ] && config_ready && [ ! -d "$NET/$WG_IF" ]; then
-			command -v ifup >/dev/null 2>&1 && ifup "$WG_IF" >/dev/null 2>&1 || true
+			ubus call network reload >/dev/null 2>&1 || return 3
 		fi
-
-		if [ "$fw_need_reload" = 1 ]; then
-			if ! fw4 -q reload >/dev/null 2>&1 && ! "$FIREWALL_INIT" reload >/dev/null 2>&1; then
-				log '防火墙重载失败'
-				return 3
-			fi
+		if [ "$ENABLED" = 1 ] && { [ -f "$RUN_DIR/net.pending" ] || [ ! -d "$NET/$WG_IF" ]; }; then
+			: > "$RUN_DIR/net.pending" || return 1
+			ifup "$WG_IF" >/dev/null 2>&1 || { echo '隧道接口未能启动，请重新应用' >&2; return 3; }
 		fi
-		prune_stale_inet
+		if [ -f "$RUN_DIR/net.pending" ]; then
+			wait_network || return 3
+			rm -f "$RUN_DIR/net.pending"
+		fi
 	fi
 
-	[ "$rc" = 0 ] && [ "$wifi_not_ready" = 1 ] && return 2
-	return $rc
+	if [ "$wifi_not_ready" = 1 ]; then
+		echo '部分无线接口尚未就绪，已更新可识别的接口，请稍后确认分流状态' >&2
+		return 2
+	fi
+	return 0
+)
+
+# 换钥时同步 netifd 持久配置和正在运行的接口。wg 只从管道读取私钥。
+save_private_key() {
+	if [ "$ENABLED" = 1 ]; then
+		uci -q set "network.$WG_IF.private_key=$1" && uci -q commit network || return 1
+		if [ -d "$NET/$WG_IF" ]; then
+			printf '%s\n' "$1" | wg set "$WG_IF" private-key /dev/stdin 2>/dev/null || return 1
+		fi
+	fi
+	uci -q set "wifi-wgtunnel.main.private_key=$1" && uci -q commit wifi-wgtunnel
 }
 
 genkey_json() {
 	command -v wg >/dev/null 2>&1 || { echo '系统未安装 wireguard-tools（缺少 wg 命令）' >&2; return 3; }
+	load_cfg || return 3
+	if [ -f "$RUN_DIR/net.pending" ] || [ -f "$RUN_DIR/fw.pending" ] ||
+	   { [ "$ENABLED" != 1 ] && owns_network; }; then
+		echo '网络或防火墙尚未同步，请先重新应用，暂不换钥' >&2
+		return 3
+	fi
+	if [ "$ENABLED" = 1 ]; then
+		check_ownership || return 3
+		if ! owns_network || [ "$(uci -q get network.$WG_IF.private_key)" != "$PRIVATE_KEY" ]; then
+			echo '请先重新应用当前隧道配置，再生成新密钥' >&2
+			return 3
+		fi
+	fi
 	priv=$(wg genkey 2>/dev/null) || { echo '生成 WireGuard 私钥失败' >&2; return 3; }
 	pub=$(printf '%s\n' "$priv" | wg pubkey 2>/dev/null) || { echo '派生 WireGuard 公钥失败' >&2; return 3; }
 	is_wg_key "$priv" && is_wg_key "$pub" || { echo '生成的密钥格式无效' >&2; return 3; }
-	uci -q set wifi-wgtunnel.main=main || return 3
-	uci -q set "wifi-wgtunnel.main.private_key=$priv" || return 3
-	uci -q commit wifi-wgtunnel || return 3
+	if ! save_private_key "$priv"; then
+		save_private_key "$PRIVATE_KEY" || { : > "$RUN_DIR/net.pending"; echo '换钥失败且旧密钥恢复不完整，请核对接口配置' >&2; return 3; }
+		echo '换钥失败，已恢复原密钥' >&2
+		return 3
+	fi
 	[ -f "$CFG_FILE" ] && chmod 0600 "$CFG_FILE" 2>/dev/null
 	printf '{"public_key":%s}\n' "$(json_str "$pub")"
 }
 
 configure_kv() {
 	[ $# -ge 1 ] || { echo '用法：ctl configure key=val ...' >&2; return 2; }
+	was_enabled=$(uci -q get wifi-wgtunnel.main.enabled) || return 3
 	uci -q set wifi-wgtunnel.main=main || return 3
 	for pair in "$@"; do
 		case "$pair" in
@@ -532,7 +775,7 @@ configure_kv() {
 		case "$k" in
 			enabled|killswitch)
 				case "$v" in 0|1) ;; *) echo "参数 $k 仅支持 0 或 1" >&2; uci -q revert wifi-wgtunnel; return 2 ;; esac
-				uci -q set "wifi-wgtunnel.main.$k=$v"
+				uci -q set "wifi-wgtunnel.main.$k=$v" || { uci -q revert wifi-wgtunnel; return 3; }
 				;;
 			private_key)
 				if [ -n "$v" ]; then
@@ -549,12 +792,14 @@ configure_kv() {
 			preshared_key)
 				if [ -n "$v" ]; then
 					is_wg_key "$v" || { echo '预共享密钥格式无效（需为 44 位 WireGuard Base64 密钥，或留空）' >&2; uci -q revert wifi-wgtunnel; return 2; }
-					uci -q set "wifi-wgtunnel.main.preshared_key=$v"
+					uci -q set "wifi-wgtunnel.main.preshared_key=$v" || { uci -q revert wifi-wgtunnel; return 3; }
 				fi
 				;;
 			clear_preshared_key)
 				case "$v" in 0|1) ;; *) echo '参数 clear_preshared_key 仅支持 0 或 1' >&2; uci -q revert wifi-wgtunnel; return 2 ;; esac
-				[ "$v" = "1" ] && uci -q set "wifi-wgtunnel.main.preshared_key="
+				if [ "$v" = 1 ] && uci -q get wifi-wgtunnel.main.preshared_key >/dev/null; then
+					uci -q delete wifi-wgtunnel.main.preshared_key || { uci -q revert wifi-wgtunnel; return 3; }
+				fi
 				;;
 			address)
 				norm=$(normalize_cidr4 "$v") || { echo '隧道地址无效（示例：10.66.66.2/32）' >&2; uci -q revert wifi-wgtunnel; return 2; }
@@ -594,19 +839,46 @@ configure_kv() {
 		esac
 	done
 
-	load_cfg
+	load_cfg || { uci -q revert wifi-wgtunnel; return 3; }
 	if [ "$ENABLED" = "1" ] && ! config_ready; then
 		echo '启用隧道前请填全本机私钥、隧道地址、服务端公钥和服务端地址' >&2
 		uci -q revert wifi-wgtunnel
 		return 2
 	fi
+	if { [ "$ENABLED" = 1 ] || [ "$was_enabled" = 1 ]; } && ! check_ownership; then
+		uci -q revert wifi-wgtunnel
+		return 3
+	fi
 
-	uci -q commit wifi-wgtunnel || return 3
+	# 关闭时先用 UCI 暂存值执行，成功后才提交关闭状态。失败则恢复原配置并重建接口。
+	if [ "$was_enabled" = 1 ] && [ "$ENABLED" = 0 ]; then
+		if apply_all "" && uci -q commit wifi-wgtunnel; then
+			[ ! -f "$CFG_FILE" ] || chmod 0600 "$CFG_FILE"
+			return 0
+		fi
+		uci -q revert wifi-wgtunnel || { : > "$RUN_DIR/net.pending"; return 3; }
+		restore_rc=0
+		apply_all "" || restore_rc=$?
+		if [ "$restore_rc" != 0 ] && [ "$restore_rc" != 2 ]; then
+			: > "$RUN_DIR/net.pending"
+			echo '关闭失败，已恢复原配置，运行状态仍待重新应用' >&2
+		else
+			echo '关闭失败，已恢复原启用配置，请确认运行状态后重试' >&2
+		fi
+		return 3
+	fi
+
+	uci -q commit wifi-wgtunnel || { uci -q revert wifi-wgtunnel; return 3; }
 	[ -f "$CFG_FILE" ] && chmod 0600 "$CFG_FILE" 2>/dev/null
+	apply_saved
+}
+
+# 2 已用于表单校验。5 表示配置已保存、部分无线接口待确认，不能报告完全生效。
+apply_saved() {
 	apply_all ""
 	rc=$?
-	[ "$rc" = 2 ] && rc=0
-	return $rc
+	[ "$rc" = 2 ] && return 5
+	return "$rc"
 }
 
 set_ssid() {
@@ -620,12 +892,9 @@ set_ssid() {
 	mkdir -p "$(dirname "$LIST")" || return 1
 	tmp="$LIST.$$"
 	{ [ -f "$LIST" ] && grep -Fxv -- "$ssid" "$LIST"; [ "$value" = 1 ] && printf '%s\n' "$ssid"; } > "$tmp"
-	mv "$tmp" "$LIST"
+	mv "$tmp" "$LIST" || return 1
 	log "$( [ "$value" = 1 ] && echo '开启' || echo '关闭' ) SSID「$ssid」走 WireGuard 加密隧道"
-	apply_all ""
-	rc=$?
-	[ "$rc" = 2 ] && rc=0
-	return $rc
+	apply_saved
 }
 
 wg_peer_stats() {
@@ -651,10 +920,12 @@ EOF
 }
 
 refresh_endpoint() {
-	load_cfg
+	load_cfg || return 3
 	[ "$ENABLED" = "1" ] && config_ready || return 0
 	# 纯 IPv4 端点无需 DNS 重解析
 	is_ipv4 "$ENDPOINT_HOST" && return 0
+	[ ! -f "$RUN_DIR/net.pending" ] && [ ! -f "$RUN_DIR/fw.pending" ] || return 3
+	owns_network && check_ownership || return 3
 	wg_peer_stats
 	now=$(date +%s 2>/dev/null || echo 0)
 	if [ "$WG_HANDSHAKE" -eq 0 ] || [ $((now - WG_HANDSHAKE)) -gt 180 ]; then
@@ -665,7 +936,11 @@ refresh_endpoint() {
 }
 
 test_tunnel() {
-	load_cfg
+	load_cfg || return 3
+	if [ -f "$RUN_DIR/net.pending" ] || [ -f "$RUN_DIR/fw.pending" ]; then
+		echo '{"ok":false,"error":"配置尚未生效，请先重新应用"}'
+		return 0
+	fi
 	wg_peer_stats
 	now=$(date +%s 2>/dev/null || echo 0)
 	hs_age=-1
@@ -699,9 +974,11 @@ read_wgt_counters() {
 	DNS_PKTS=0
 	TUN_PKTS=0
 	KS_PKTS=0
+	KS_ACTIVE=0
 	eval "$(nft list table inet fw4 2>/dev/null | awk '
 		/^[[:space:]]*chain wifi_wgtunnel_[a-z0-9_]+[[:space:]]*\{/ { cur = $2; next }
 		cur != "" && /^[[:space:]]*\}/ { cur = ""; next }
+		cur == "wifi_wgtunnel_killswitch" && /reject/ && /kill-switch block WAN leak/ { active = 1 }
 		cur != "" && /counter packets [0-9]+/ {
 			line = $0
 			sub(/.*counter packets /, "", line)
@@ -713,14 +990,26 @@ read_wgt_counters() {
 		}
 		END {
 			printf "DNS_PKTS=%d\nTUN_PKTS=%d\nKS_PKTS=%d\n", dns + 0, tun + 0, ks + 0
+			printf "KS_ACTIVE=%d\n", active + 0
 		}')"
 }
 
 status_json() {
-	load_cfg
+	load_cfg || return 3
 	wg_inst=0; command -v wg >/dev/null 2>&1 && wg_inst=1
 	iface_up=0; [ -d "$NET/$WG_IF" ] && iface_up=1
-	bridge_active=0; nft list table bridge wifi_wgtunnel >/dev/null 2>&1 && bridge_active=1
+	bridge_rules=$(nft list table bridge wifi_wgtunnel 2>/dev/null)
+	marked=$(printf '%s\n' "$bridge_rules" | grep 'iifname .*mark set' | grep -F "$MARK")
+	held=$(printf '%s\n' "$bridge_rules" | grep -F 'wifi-wgtunnel: pending SSID')
+	bridge_active=0; [ -n "$marked" ] && bridge_active=1
+	fw_pending=0; [ -f "$RUN_DIR/fw.pending" ] && fw_pending=1
+	net_pending=0; [ -f "$RUN_DIR/net.pending" ] && net_pending=1
+	live=$(ap_ifaces)
+	wifi_pending=0
+	if [ "$ENABLED" = 1 ] && [ -s "$LIST" ] &&
+	   { [ -f "$RUN_DIR/wifi.pending" ] || [ -n "$held" ] || [ -z "$live" ] || printf '%s\n' "$live" | grep -q "${TAB}\$"; }; then
+		wifi_pending=1
+	fi
 	pub=$(derive_public_key)
 	wg_peer_stats
 	read_wgt_counters
@@ -752,6 +1041,11 @@ status_json() {
 	printf '"config_ready":%s,' "$(json_bool "$ready")"
 	printf '"iface_up":%s,' "$(json_bool "$iface_up")"
 	printf '"bridge_active":%s,' "$(json_bool "$bridge_active")"
+	printf '"fw_pending":%s,' "$(json_bool "$fw_pending")"
+	printf '"net_pending":%s,' "$(json_bool "$net_pending")"
+	printf '"wifi_pending":%s,' "$(json_bool "$wifi_pending")"
+	printf '"wifi_held":%s,' "$([ -n "$held" ] && echo true || echo false)"
+	printf '"killswitch_active":%s,' "$(json_bool "$KS_ACTIVE")"
 	printf '"endpoint":%s,' "$(json_str "$WG_ENDPOINT")"
 	printf '"latest_handshake":%s,' "$WG_HANDSHAKE"
 	printf '"handshake_age":%s,' "$hs_age"
@@ -763,7 +1057,6 @@ status_json() {
 	printf '},'
 	printf '"ssids":['
 
-	live=$(ap_ifaces)
 	first=1
 	seen=''
 	emit() {
@@ -771,19 +1064,26 @@ status_json() {
 		[ -n "$ssid" ] || return 0
 		case "$seen" in *"$TAB$ssid$TAB"*) return ;; esac
 		seen="$seen$TAB$ssid$TAB"
-		ifs='' stations=0
+		ifs='' stations=0 active=true pending=false any_mark=false unexpected=false
 		for ifn in $(printf '%s\n' "$live" | awk -F "$TAB" -v s="$ssid" '$2 == s { print $1 }'); do
+			case "$marked" in *"\"$ifn\""*) any_mark=true ;; *) active=false ;; esac
+			case "$held" in *"\"$ifn\""*) pending=true ;; esac
 			ifs="$ifs$(json_str "$ifn"),"
 			n=$(iwinfo "$ifn" assoclist 2>/dev/null | grep -c '^[0-9A-Fa-f][0-9A-Fa-f]:')
 			stations=$((stations + n))
 		done
 		tun=false; is_listed_in "$LIST" "$ssid" && tun=true
+		if [ "$any_mark" = true ] && { [ "$tun" = false ] || [ "$ENABLED" != 1 ]; }; then
+			unexpected=true
+		fi
+		[ "$tun" = true ] && [ "$ENABLED" = 1 ] && [ -n "$ifs" ] &&
+			[ "$fw_pending$net_pending" = 00 ] && [ "$iface_up" = 1 ] || active=false
 		lo=false; is_listed_in "$LANONLY_LIST" "$ssid" && lo=true
 		[ "$first" = 1 ] || printf ','
 		first=0
-		printf '{"ssid":%s,"radio":%s,"disabled":%s,"tunneled":%s,"lanonly":%s,"ifnames":[%s],"stations":%s}' \
+		printf '{"ssid":%s,"radio":%s,"disabled":%s,"tunneled":%s,"lanonly":%s,"active":%s,"pending":%s,"unexpected":%s,"ifnames":[%s],"stations":%s}' \
 			"$(json_str "$ssid")" "$(json_str "$band")" "$([ "$off" = 1 ] && echo true || echo false)" \
-			"$tun" "$lo" "${ifs%,}" "$stations"
+			"$tun" "$lo" "$active" "$pending" "$unexpected" "${ifs%,}" "$stations"
 	}
 	while IFS="$TAB" read -r ssid band off; do
 		emit "$ssid" "$band" "$off"
@@ -808,6 +1108,22 @@ with_lock() {
 	) 9>"$LOCK_FILE"
 }
 
+# 只有上次应用留下待确认接口时才重试。手动切换 SSID 也会触发，不依赖新的 net add。
+watch_wifi() {
+	delay=3
+	while sleep "$delay"; do
+		if [ ! -f "$RUN_DIR/wifi.pending" ]; then
+			delay=3
+			continue
+		fi
+		if with_lock apply_all "" >/dev/null 2>&1; then
+			delay=3
+		elif [ "$delay" -lt 24 ]; then
+			delay=$((delay * 2))
+		fi
+	done
+}
+
 cmd=$1
 [ $# -gt 0 ] && shift
 
@@ -828,6 +1144,9 @@ case "$cmd" in
 	apply)
 		with_lock apply_all "$@"
 		;;
+	watch)
+		watch_wifi
+		;;
 	test)
 		test_tunnel
 		;;
@@ -835,13 +1154,16 @@ case "$cmd" in
 		with_lock refresh_endpoint
 		;;
 	render-bridge)
+		load_cfg || exit 3
+		tmp_map=''
 		render_bridge "$@"
 		;;
 	render-inet)
+		load_cfg || exit 3
 		render_inet "$@"
 		;;
 	*)
-		echo '用法：ctl status | genkey | configure k=v ... | set <SSID> <1|0> | apply | test | refresh-endpoint | render-bridge | render-inet' >&2
+		echo '用法：ctl status | genkey | configure k=v ... | set <SSID> <1|0> | apply | watch | test | refresh-endpoint | render-bridge | render-inet' >&2
 		exit 2
 		;;
 esac

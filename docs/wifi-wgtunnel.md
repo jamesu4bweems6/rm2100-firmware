@@ -44,11 +44,21 @@ cat /etc/wireguard/server.pub   # 记下服务端公钥，待会填到路由器
    systemctl enable wg-quick@wg0
    ```
 
-4. 回到路由器 LuCI 页面，填写 **服务端公钥**、**服务端地址（公网 IP 或 DDNS 域名）**、**服务端端口**（或直接粘贴现成客户端 `wg0.conf` 点「解析并填入下方表单」）。
+4. 回到路由器 LuCI 页面，填写 **服务端公钥**、**服务端地址（公网 IP 或 DDNS 域名）**、**服务端端口**。也可以导入现成的客户端 `wg0.conf`。仅支持单个 `[Peer]`，检测到多个时会拒绝整份导入，表单保持原样。
 5. 勾选 **「启用 WiFi WireGuard 隧道」** 与 **「断隧防泄漏（Kill-Switch）」**，点击 **「保存并应用」**。
 6. 先不要急着切 Wi-Fi，点击页面顶部的 **「测试隧道连通性」**：看到绿色 **「隧道通畅（RTT xx ms）」** 后，再在 **「按 Wi-Fi 名称（SSID）分流」** 中开启手机所连 Wi-Fi 的开关。
 
 > 建议：若希望电脑也接 Wi-Fi 且不走隧道，可在「网络 → 无线」里额外开一个专门给手机连的 SSID（例如 `MyWiFi-Phone`），只对手机专用 SSID 开启加密隧道。
+
+### 变更配置时的注意事项
+
+- 隧道已启用时，确认生成新密钥会立即更新本机配置和运行中的接口。请同步更新服务端的客户端公钥，更新前隧道会中断。换钥失败时控制器会尝试恢复原密钥。
+- 导入带公钥的新 Peer 时，如果没有 `PresharedKey`，页面会清空输入框并勾选「清除已保存的预共享密钥」。点击保存后，本机和接口配置中的旧 PSK 都会清除。只编辑其他表单项或只导入 `[Interface]` 时保留原 PSK。
+- 控制器在自建的四个 network 配置段记录 `managed_by=wifi-wgtunnel`。已有同名段没有该标识时不会自动接管，旧版只写了 Peer 描述的配置也适用。遇到冲突请先备份、核对归属并解决重名。
+- 无线接口正在启动时，已识别的 AP 会独立更新。单个接口消失时保留仍选中的 SSID 的原标记。启用 Kill-Switch 并选中至少一个 SSID 时，无法确认归属的接口使用临时标记 `0x08000000`，暂停外网转发和本机 DNS 查询。取消分流时，无法识别的接口也会先暂停，确认 SSID 后恢复直连。
+- 命令行 `apply` 返回 2、`set` 或 `configure` 返回 5 表示有接口待确认。procd 监督的 `ctl watch` 会在 3、6、12 秒后重试，之后每 24 秒重试一次，直至恢复。没有待确认接口时不重新应用规则。
+- 重载后会核对运行中的网桥标记、DNS 目标、拦截和源 NAT 规则。重载失败时恢复原规则文件并保留待重试状态。接口更新失败时旧握手不代表新配置已生效。请排除故障后点击「立即重新应用」，同步完成前换钥和连通性测试会暂停。
+- 关闭失败时会尝试恢复原启用配置和运行状态。如仍提示待重新应用，先恢复同步，再重试关闭。
 
 ## 技术架构与防冲突设计
 
@@ -57,7 +67,7 @@ cat /etc/wireguard/server.pub   # 记下服务端公钥，待会填到路由器
 | 网桥入站打标 | `/etc/wifi-wgtunnel.nft` (`table bridge wifi_wgtunnel`, priority `-200`) | 复用 `kmod-nft-bridge`，为选中 SSID 的 AP 网口入站包按位或上标记 `0x10000000` |
 | 标记位规划 | `0x40000000`=`wifi-lanonly`，`0x20000000`=`campus-uaproxy`（ct mark），`0x10000000`=`wifi-wgtunnel` | 三者独立互不冲突；若同一 SSID 同时设了「WiFi 仅内网」，仅内网（`filter - 20`）优先于隧道（`filter - 19`） |
 | 策略路由 | OpenWrt `netifd` UCI：`network.wgtunnel`（`route_allowed_ips=0`）+ `route`（表 `210`）+ `rule`（`0x10000000/0x10000000 -> 210`, priority `100`） | 路由器本机（priority `0` `local` 表）和同网段二层互访不受影响；有线设备无标记走 `main` 主表直连校园网 |
-| 零泄漏 DNS | `45-wifi-wgtunnel.nft` `wifi_wgtunnel_dns_dnat` (`dstnat + 2`) | 早于 `campus_dns_redirect`（`dstnat + 5`），将带 `0x10000000`（且非 `wifi-lanonly`）的 UDP/TCP 53 直接 DNAT 到 `tunnel_dns`（默认 `223.5.5.5`），经表 `210` 走 `wgtunnel` |
+| DNS 分流 | `wifi_wgtunnel_dns_dnat` 和 `wifi_wgtunnel_proxy_input` | 已标记且非仅内网的 IPv4 端口 53 新连接经 DNAT 发往隧道 DNS。旧连接若仍指向本机 DNS，input 链会拒绝 UDP 查询并重置 TCP 连接，客户端需要重建连接。 |
 | 断隧 Kill-Switch | `45-wifi-wgtunnel.nft` `wifi_wgtunnel_killswitch` (`filter - 19`) | 拒绝带标记的 IPv6 外出，并在开启 Kill-Switch 时拒绝任何出口既不是 `br-lan` 也不是 `wgtunnel` 的转发包 |
 | 防检测联动 | `campus-antidetect/ctl` | `postrouting`（TTL/IP-ID/DSCP/TS）与 `forward`（SYN 限速/DoT/QUIC/DoH/STUN）跳过 `oifname "wgtunnel"` 内层包，避免重复递增外层 IP-ID；`campus_dns_redirect` 与 `campus_uaproxy_redirect` 跳过带 `0x10000000` 标记的流量 |
 | 安全与自保 | `0600` 权限 + `nft -c` 干跑 + `fw4guard` | 私钥与预共享密钥存 `/etc/config/wifi-wgtunnel`（`0600`），`ctl status` 永不回传明文私钥；写入前先 `nft -c` 校验，`89-campus-fw4guard` 开机校验失败时自动隔离 `/etc/wifi-wgtunnel.nft` 保 LAN 不断网 |
@@ -78,6 +88,7 @@ cat /etc/wireguard/server.pub   # 记下服务端公钥，待会填到路由器
 
 - 命令行控制引擎测试：`python3 tests/test_wifi_wgtunnel.py`（在 `dash`/`ash` 下以桩环境覆盖密钥生成、参数校验、UCI 网络与防火墙同步、DNS DNAT、Kill-Switch、Wi-Fi 未就绪保护、断隧清理、域名刷新与文件卫生）。
 - LuCI 前端逻辑测试：`node tests/test_wifi_wgtunnel_web.cjs`（覆盖 `wg0.conf` 导入解析、状态徽章、SSID 冲突展示与服务端模板公钥自动填充）。
+- Linux 下的 `tests/test_proxy_isolation.py --dns` 在隔离网络命名空间内复用切换前的 TCP 和 UDP DNS 连接，核对旧连接拦截和新查询的 DNAT。
 - CI 规则校验：在 Linux 网络命名空间用真实 `nft -c` 校验网桥规则以及 `10-campus-antidetect.nft` + `40-wifi-lanonly.nft` + `45-wifi-wgtunnel.nft` 合并规则集，并用 `unsquashfs` 核对 `kmod-wireguard`、`wireguard-tools`、`ip-tiny`、`usr/bin/wg` 及 `0600` 私钥配置权限。
 
 > 实机验证边界：上述离线测试、规则干跑校验与镜像核验均已在 CI 覆盖；在 RM AC2100 真机连接真实国内 VPS 后的握手稳定性、吞吐率及多设备长期免封禁效果仍需刷机后实测确认。

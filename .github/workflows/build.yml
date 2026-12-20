@@ -292,6 +292,8 @@ jobs:
           fi
           # 两个独立网络命名空间模拟已接通的代理和同端口 LAN 连接。
           sudo unshare --net python3 tests/test_proxy_isolation.py /tmp/antidetect-strict.nft
+          # 复用切换前的 UDP/TCP DNS 连接，验证旧连接被拦截，新连接使用隧道 DNS。
+          sudo unshare --net python3 tests/test_proxy_isolation.py --dns /tmp/antidetect-strict.nft /tmp/wifi-wgtunnel-inet.nft /tmp/wifi-wgtunnel-bridge.nft
           exit $rc
 
       - name: Build firmware

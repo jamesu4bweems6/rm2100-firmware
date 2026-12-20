@@ -4,10 +4,7 @@
 [ -d "/sys/class/net/$INTERFACE/phy80211" ] || exit 0
 [ -s /etc/wifi-wgtunnel.list ] || grep -q '^table bridge wifi_wgtunnel {' /etc/wifi-wgtunnel.nft 2>/dev/null || exit 0
 (
-	for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-		iwinfo "$INTERFACE" info 2>/dev/null | head -n1 | grep -q 'ESSID: "' && break
-		sleep 2
-	done
+	# 立即同步一次，尚未识别的接口由 procd 监督的 watch 继续重试。
 	/usr/libexec/wifi-wgtunnel/ctl apply
 ) </dev/null >/dev/null 2>&1 &
 exit 0

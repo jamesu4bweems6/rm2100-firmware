@@ -62,6 +62,7 @@ function parseWgConf(text) {
 	var fields = {};
 	var warnings = [];
 	var section = '';
+	var seenPeer = false;
 	var lines = String(text || '').split(/\r?\n/);
 
 	for (var i = 0; i < lines.length; i++) {
@@ -70,6 +71,11 @@ function parseWgConf(text) {
 		var sec = /^\[([^\]]+)\]$/.exec(raw);
 		if (sec) {
 			section = sec[1].trim().toLowerCase();
+			if (section === 'peer') {
+				if (seenPeer)
+					return { fields: {}, warnings: [], error: '检测到多个 [Peer]，请只保留要使用的一个 [Peer] 后重新导入。' };
+				seenPeer = true;
+			}
 			continue;
 		}
 		var eq = raw.indexOf('=');
@@ -135,6 +141,8 @@ function parseWgConf(text) {
 			}
 		}
 	}
+	if (seenPeer && !fields.peer_public_key)
+		return { fields: {}, warnings: warnings, error: '缺少 [Peer] PublicKey，未导入任何字段。' };
 	return { fields: fields, warnings: warnings };
 }
 
@@ -204,6 +212,10 @@ function buildOverviewRows(st) {
 	var rt = (st && st.runtime) || {};
 	var ssids = (st && st.ssids) || [];
 	var selected = ssids.filter(function(s) { return !!s.tunneled; });
+	var allMarked = cfg.enabled && rt.config_ready && !rt.net_pending && !rt.fw_pending && !rt.wifi_pending && rt.bridge_active &&
+		selected.length > 0 && selected.every(function(s) { return s.active; }) &&
+		!ssids.some(function(s) { return s.unexpected; });
+	var protectedWifi = allMarked && rt.killswitch_active;
 	var rows = [];
 
 	// 1. 隧道连接状态
@@ -213,6 +225,13 @@ function buildOverviewRows(st) {
 			name: 'WireGuard 隧道',
 			summary: '未安装 wireguard-tools',
 			detail: '固件缺少 wg 工具，请刷入完整 v2.18.0 或更高版本固件。'
+		});
+	} else if (rt.net_pending || rt.fw_pending) {
+		rows.push({
+			level: 'error',
+			name: 'WireGuard 隧道',
+			summary: rt.net_pending ? '网络配置待重新应用' : '防火墙重载待重试',
+			detail: '运行中的接口可能仍在使用旧配置。请先重新应用，确认成功后再测试或换钥。'
 		});
 	} else if (!cfg.enabled) {
 		rows.push({
@@ -261,7 +280,14 @@ function buildOverviewRows(st) {
 	}
 
 	// 2. Wi-Fi 策略路由与网桥分流
-	if (!cfg.enabled || !rt.config_ready) {
+	if (rt.fw_pending || rt.net_pending) {
+		rows.push({
+			level: 'error',
+			name: 'Wi-Fi 策略分流',
+			summary: rt.fw_pending ? '防火墙重载待重试' : '网络配置待重新应用',
+			detail: '运行中的规则与保存的设置可能不同，请检查日志并点击“立即重新应用”。'
+		});
+	} else if (!cfg.enabled || !rt.config_ready) {
 		rows.push({
 			level: 'muted',
 			name: 'Wi-Fi 策略分流',
@@ -275,7 +301,7 @@ function buildOverviewRows(st) {
 			summary: '隧道已就绪，尚未选择 Wi-Fi',
 			detail: '建议先点“测试隧道连通性”确认通畅，再在下方列表中开启手机所连 Wi-Fi 的隧道开关。'
 		});
-	} else if (rt.bridge_active) {
+	} else if (allMarked) {
 		rows.push({
 			level: 'ok',
 			name: 'Wi-Fi 策略分流',
@@ -288,15 +314,16 @@ function buildOverviewRows(st) {
 			level: 'warn',
 			name: 'Wi-Fi 策略分流',
 			summary: '网桥规则待生效',
-			detail: '已选中的 SSID 当前无在线 AP 网口或 Wi-Fi 正在重启；若 Wi-Fi 已开启请点击“立即重新应用”。'
+			detail: (rt.wifi_held && rt.killswitch_active ? '未识别且没有原隧道标记的无线接口已暂停外网转发。' : '尚未确认全部选中接口的标记。') +
+				'无线启动完成后请再次检查，必要时点击“立即重新应用”。'
 		});
 	}
 
 	// 3. DNS 封装与断隧防泄漏
 	rows.push({
-		level: cfg.killswitch ? 'ok' : 'warn',
+		level: cfg.killswitch && protectedWifi ? 'ok' : 'warn',
 		name: 'DNS 封装与防泄漏',
-		summary: cfg.killswitch ? 'Kill-Switch 已开启（零泄漏）' : 'Kill-Switch 已关闭',
+		summary: !cfg.killswitch ? 'Kill-Switch 已关闭' : protectedWifi ? 'Kill-Switch 已开启' : 'Kill-Switch 待确认',
 		detail: '隧道内 DNS：' + (cfg.tunnel_dns || '223.5.5.5') +
 			' ｜ 已加密转发 ' + (rt.tunneled_packets || 0) + ' 包' +
 			' ｜ 隧道 DNS ' + (rt.dns_dnat_packets || 0) + ' 包' +
@@ -353,13 +380,22 @@ return view.extend({
 			])
 		].concat(ssids.map(function(s) {
 			var stateBadge;
-			if (s.lanonly && s.tunneled) {
+			if (rt.net_pending) {
+				stateBadge = badge('warn', '等待网络配置重新应用');
+			} else if (rt.fw_pending) {
+				stateBadge = badge('warn', '等待防火墙重新应用');
+			} else if (s.unexpected) {
+				stateBadge = badge('warn', '旧分流标记尚未移除');
+			} else if (s.pending) {
+				stateBadge = badge('warn', '外网转发暂停，等待重新应用');
+			} else if (s.lanonly && s.tunneled) {
 				stateBadge = badge('warn', '仅内网（优先于隧道）');
 			} else if (s.lanonly) {
 				stateBadge = badge('muted', '仅内网（无法上外网）');
 			} else if (s.tunneled && cfg.enabled && rt.config_ready) {
-				stateBadge = badge(s.ifnames && s.ifnames.length ? 'ok' : 'warn',
-					s.ifnames && s.ifnames.length ? '走 WireGuard 加密隧道' : '走加密隧道（WiFi 未开启）');
+				stateBadge = s.active && rt.bridge_active
+					? badge('ok', '走 WireGuard 加密隧道')
+					: badge('warn', '网桥分流待确认');
 			} else if (s.tunneled) {
 				stateBadge = badge('warn', '已选定（等待启用隧道）');
 			} else {
@@ -389,10 +425,12 @@ return view.extend({
 		var self = this;
 		btn.disabled = true;
 		return fs.exec(CTL, [ 'set', ssid, on ? '1' : '0' ]).then(function(res) {
+			if (res.code == 5)
+				return ui.addNotification(null, E('p', {}, [ res.stderr || '部分无线接口仍待确认。' ]), 'warning');
 			if (res.code != 0)
 				throw new Error(res.stderr || ('退出码 ' + res.code));
 			ui.addNotification(null, E('p', {}, [
-				on ? ('已为“' + ssid + '”开启加密隧道分流：连该 Wi-Fi 的手机外网与 DNS 将全部走 WireGuard，内网互访保持不变。')
+				on ? ('已选中“' + ssid + '”，请在分流列表确认生效状态。')
 				   : ('已为“' + ssid + '”关闭加密隧道，恢复直连校园网。')
 			]), 'info');
 		}).catch(function(err) {
@@ -407,7 +445,9 @@ return view.extend({
 		var self = this;
 		btn.disabled = true;
 		return fs.exec(CTL, [ 'apply' ]).then(function(res) {
-			if (res.code != 0 && res.code != 2)
+			if (res.code == 2)
+				return ui.addNotification(null, E('p', {}, [ res.stderr || '部分无线接口仍待确认。' ]), 'warning');
+			if (res.code != 0)
 				throw new Error(res.stderr || ('退出码 ' + res.code));
 			ui.addNotification(null, E('p', {}, [ '已重新同步 WireGuard 接口、策略路由与防火墙规则。' ]), 'info');
 		}).catch(function(err) {
@@ -460,6 +500,15 @@ return view.extend({
 
 	runGenKey: function(btn) {
 		var self = this;
+		var rt = (self.lastStatus && self.lastStatus.runtime) || {};
+		if (rt.net_pending || rt.fw_pending) {
+			ui.addNotification(null, E('p', {}, [ '配置尚未生效，请先重新应用，再生成密钥。' ]), 'warning');
+			return;
+		}
+		if (self.lastStatus && self.lastStatus.config && self.lastStatus.config.enabled &&
+		    !window.confirm('新密钥会立即替换正在使用的密钥。服务端更新本机公钥前，隧道将中断。是否继续？'))
+			return;
+		if (self.testResultBox) self.testResultBox.replaceChildren();
 		btn.disabled = true;
 		return fs.exec(CTL, [ 'genkey' ]).then(function(res) {
 			if (res.code != 0)
@@ -487,6 +536,10 @@ return view.extend({
 			return;
 		}
 		var parsed = parseWgConf(text);
+		if (parsed.error) {
+			ui.addNotification(null, E('p', {}, [ parsed.error ]), 'error');
+			return;
+		}
 		var keys = Object.keys(parsed.fields);
 		if (!keys.length) {
 			ui.addNotification(null, E('p', {}, [ '未识别到有效的 [Interface] / [Peer] 字段，请检查配置格式。' ]), 'error');
@@ -496,8 +549,13 @@ return view.extend({
 		keys.forEach(function(k) {
 			if (inp[k]) inp[k].value = parsed.fields[k];
 		});
-		if (parsed.fields.preshared_key && inp.clear_preshared_key)
-			inp.clear_preshared_key.checked = false;
+		// 完整 Peer 替换旧 Peer。手动编辑时留空仍表示保留已保存的 PSK。
+		if (parsed.fields.peer_public_key) {
+			var clearPsk = !parsed.fields.preshared_key;
+			if (clearPsk && inp.preshared_key) inp.preshared_key.value = '';
+			if (inp.clear_preshared_key) inp.clear_preshared_key.checked = clearPsk;
+			if (clearPsk) parsed.warnings.push('新 Peer 没有预共享密钥，保存时将清除旧密钥');
+		}
 		var msg = '已解析并填入 ' + keys.length + ' 项参数，请确认无误后点击“保存并应用”。';
 		if (parsed.warnings.length)
 			msg += ' 注意：' + parsed.warnings.join('；');
@@ -526,17 +584,23 @@ return view.extend({
 		args.push('keepalive=' + inp.keepalive.value.trim());
 		args.push('table_id=' + inp.table_id.value.trim());
 
+		if (self.testResultBox) self.testResultBox.replaceChildren();
 		btn.disabled = true;
 		return fs.exec(CTL, args).then(function(res) {
-			if (res.code != 0)
+			if (res.code != 0 && res.code != 5)
 				throw new Error(res.stderr || ('退出码 ' + res.code));
 			inp.private_key.value = '';
 			inp.preshared_key.value = '';
+			if (self.importTextarea) self.importTextarea.value = '';
 			if (inp.clear_preshared_key) inp.clear_preshared_key.checked = false;
-			ui.addNotification(null, E('p', {}, [ '配置已保存并应用。建议点“测试隧道连通性”确认握手正常后再开启 Wi-Fi 隧道。' ]), 'info');
+			if (res.code == 5)
+				ui.addNotification(null, E('p', {}, [ res.stderr || '配置已保存，部分无线接口仍待确认。' ]), 'warning');
+			else
+				ui.addNotification(null, E('p', {}, [ '配置已保存并应用。建议点“测试隧道连通性”确认握手正常后再开启 Wi-Fi 隧道。' ]), 'info');
 			return self.refresh(true);
 		}).catch(function(err) {
-			ui.addNotification(null, E('p', {}, [ '保存失败：' + (err.message || err) ]), 'error');
+			ui.addNotification(null, E('p', {}, [ '保存或应用失败：' + (err.message || err) ]), 'error');
+			return self.refresh();
 		}).then(function() {
 			btn.disabled = false;
 		});
@@ -565,6 +629,8 @@ return view.extend({
 		return L.resolveDefault(readStatus(), null).then(function(st) {
 			if (!st) return;
 			self.lastStatus = st;
+			if (self.testResultBox && st.runtime && (st.runtime.net_pending || st.runtime.fw_pending))
+				self.testResultBox.replaceChildren(badge('warn', '配置尚未生效，请重新应用后再测试。'));
 			if (self.overviewBox)
 				self.overviewBox.replaceChildren(self.renderOverviewBox(st));
 			if (self.ssidBox)
@@ -648,6 +714,9 @@ return view.extend({
 			}),
 			preshared_key: E('input', {
 				'type': 'password',
+				'input': function(ev) {
+					if (ev.currentTarget.value.trim()) self.formInputs.clear_preshared_key.checked = false;
+				},
 				'class': 'cbi-input-text',
 				'autocomplete': 'off',
 				'style': 'font-family:monospace;max-width:440px',

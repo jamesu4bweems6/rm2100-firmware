@@ -53,6 +53,12 @@ uci_del_one() {
 	k=$1
 	awk -v k="$k" 'index($0, k "=") != 1 && index($0, k ".") != 1' "$STATE/uci.db" > "$STATE/uci.db.tmp" && mv "$STATE/uci.db.tmp" "$STATE/uci.db"
 }
+# 仅提交或还原指定包。提交 network 不应连同 wifi-wgtunnel 的暂存值一起写入。
+uci_copy_package() {
+	awk -v p="$1." 'FILENAME == ARGV[1] { if (index($0,p) != 1) print; next }
+		index($0,p) == 1 { print }' "$STATE/$3" "$STATE/$2" > "$STATE/uci.tmp" &&
+		mv "$STATE/uci.tmp" "$STATE/$3"
+}
 uci() {
 	[ "$1" = "-q" ] && shift
 	cmd=$1; shift
@@ -81,11 +87,15 @@ uci() {
 			uci_del_one "$1"
 			;;
 		commit)
-			cp "$STATE/uci.db" "$STATE/uci.committed"
+			if [ -e "$STATE/fail_commit_$1" ]; then
+				rm "$STATE/fail_commit_$1"
+				return 1
+			fi
+			uci_copy_package "$1" uci.db uci.committed || return 1
 			echo "uci commit $1" >> "$STATE/calls"
 			;;
 		revert)
-			[ -f "$STATE/uci.committed" ] && cp "$STATE/uci.committed" "$STATE/uci.db"
+			uci_copy_package "$1" uci.committed uci.db || return 1
 			echo "uci revert $1" >> "$STATE/calls"
 			;;
 		batch)
@@ -99,7 +109,7 @@ uci() {
 					set|add_list) uci_set_one "$rest" || return 1 ;;
 					delete) uci_del_one "$rest" ;;
 					commit)
-						cp "$STATE/uci.db" "$STATE/uci.committed"
+						uci_copy_package "$rest" uci.db uci.committed || return 1
 						echo "uci commit $rest" >> "$STATE/calls"
 						;;
 				esac
@@ -125,8 +135,21 @@ wg() {
 			read -r _priv
 			printf '%s\n' "${FAKE_WG_PUB:-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=}"
 			;;
+		set)
+			[ "$2 $3 $4" = 'wgtunnel private-key /dev/stdin' ] || return 1
+			read -r _key || return 1
+			if [ -f "$STATE/wg_fail_once" ]; then
+				rm "$STATE/wg_fail_once"
+				return 1
+			fi
+			printf '%s' "$_key" > "$STATE/live_private_key"
+			;;
 		show)
-			[ -f "$STATE/wg_dump" ] && cat "$STATE/wg_dump"
+			case "$3" in
+				public-key) printf '%s\n' "$FAKE_WG_PUB" ;;
+				endpoints) cat "$STATE/live_endpoints" ;;
+				dump) [ -f "$STATE/wg_dump" ] && cat "$STATE/wg_dump" ;;
+			esac
 			;;
 	esac
 }
@@ -141,11 +164,11 @@ nft() {
 			;;
 		"list table")
 			if [ "$3" = bridge ] && [ "$4" = wifi_wgtunnel ]; then
-				[ -f "$STATE/bridge_active" ]
+				cat "$STATE/bridge_active" 2>/dev/null
 				return $?
 			fi
 			if [ "$3" = inet ] && [ "$4" = fw4 ]; then
-				[ -f "$STATE/nft_fw4_out" ] && cat "$STATE/nft_fw4_out"
+				if [ -f "$STATE/nft_fw4_out" ]; then cat "$STATE/nft_fw4_out"; else cat "$STATE/inet_active" 2>/dev/null; fi
 				return 0
 			fi
 			;;
@@ -154,7 +177,17 @@ nft() {
 }
 fw4() {
 	echo "fw4 $*" >> "$STATE/calls"
-	[ ! -f "$STATE/fw4_fail" ]
+	[ ! -f "$STATE/fw4_fail" ] || return 1
+	[ ! -f "$STATE/fw4_noop" ] || return 0
+	cp "$WIFI_WGT_INET_NFT" "$STATE/inet_active"
+	if [ "$(uci -q get firewall.wgtunnel.masq)" = 1 ]; then
+		printf '\nchain srcnat_wgtunnel {\n\tmeta nfproto ipv4 masquerade\n}\n' >> "$STATE/inet_active"
+	fi
+	if grep -q 'table bridge wifi_wgtunnel {' "$WIFI_WGT_BRIDGE_NFT"; then
+		cp "$WIFI_WGT_BRIDGE_NFT" "$STATE/bridge_active"
+	else
+		rm -f "$STATE/bridge_active"
+	fi
 }
 ubus() {
 	echo "ubus $*" >> "$STATE/calls"
@@ -162,11 +195,17 @@ ubus() {
 }
 ifup() {
 	echo "ifup $*" >> "$STATE/calls"
+	[ ! -f "$STATE/ifup_fail" ] || return 1
+	[ ! -f "$STATE/ifup_noop" ] || return 0
 	mkdir -p "$WIFI_WGT_NET/$1"
+	printf '%s\t%s:%s\n' "$(uci -q get network.wgtunnel_peer.public_key)" \
+		"$(uci -q get network.wgtunnel_peer.endpoint_host)" "$(uci -q get network.wgtunnel_peer.endpoint_port)" > "$STATE/live_endpoints"
 	return 0
 }
 ifdown() {
 	echo "ifdown $*" >> "$STATE/calls"
+	[ ! -f "$STATE/ifdown_fail" ] || return 1
+	[ ! -f "$STATE/ifdown_noop" ] || return 0
 	rm -rf "$WIFI_WGT_NET/$1"
 	return 0
 }
@@ -191,6 +230,12 @@ logger() {
 }
 flock() {
 	return 0
+}
+sleep() {
+	# 让 watch 在隔离目录中跑有限次轮询，避免测试真的等待退避时间。
+	echo "sleep $1" >> "$STATE/calls"
+	ticks=$((${ticks:-0} + 1))
+	[ "$ticks" -le "${WATCH_TICKS:-0}" ]
 }
 '''
 
@@ -295,6 +340,7 @@ class FakeRouter:
             WIFI_WGT_NET=(self.dir / 'net').as_posix(),
             WIFI_WGT_RUN_DIR=(self.dir / 'run').as_posix(),
             WIFI_WGT_LOCK=(self.dir / 'run/lock').as_posix(),
+            WIFI_WGT_FIREWALL_INIT='false',
             WIFI_WGT_CFG_FILE=self.cfg_file.as_posix(),
             FAKE_WG_PRIV=PRIV_KEY,
             FAKE_WG_PUB=PUB_KEY,
@@ -482,7 +528,6 @@ class CtlTests(unittest.TestCase):
         self.assertEqual(self._configure_valid().returncode, 0)
         self.assertEqual(self.r.run('set', '91', '1').returncode, 0)
         self.r.lanonly_list.write_text('91\n', encoding='utf-8', newline='\n')
-        (self.r.dir / 'bridge_active').write_text('1', encoding='utf-8')
         (self.r.dir / 'wg_dump').write_text(
             f'{PRIV_KEY}\t{PUB_KEY}\t51820\toff\n'
             f'{PEER_KEY}\t(none)\t1.2.3.4:51820\t0.0.0.0/0\t1700000000\t123456\t654321\t25\n',
@@ -496,7 +541,7 @@ class CtlTests(unittest.TestCase):
             '\t\tiifname "br-lan" tcp dport 53 counter packets 3 bytes 180 dnat ip to 119.29.29.29:53\n'
             '\t}\n'
             '\tchain wifi_wgtunnel_killswitch {\n'
-            '\t\tmeta mark & 0x10000000 != 0 oifname != "br-lan" oifname != "wgtunnel" counter packets 5 bytes 300 reject\n'
+            '\t\tmeta mark & 0x10000000 != 0 oifname != "br-lan" oifname != "wgtunnel" counter packets 5 bytes 300 reject comment "wifi-wgtunnel: kill-switch block WAN leak"\n'
             '\t\tmeta mark & 0x10000000 != 0 oifname "wgtunnel" counter packets 999 bytes 888000 comment "wifi-wgtunnel: count tunneled Wi-Fi egress"\n'
             '\t}\n'
             '}\n',
@@ -511,6 +556,8 @@ class CtlTests(unittest.TestCase):
         self.assertTrue(rt['config_ready'])
         self.assertTrue(rt['iface_up'])
         self.assertTrue(rt['bridge_active'])
+        self.assertTrue(rt['killswitch_active'])
+        self.assertFalse(rt['fw_pending'])
         self.assertEqual(rt['endpoint'], '1.2.3.4:51820')
         self.assertEqual(rt['handshake_age'], 42)
         self.assertEqual(rt['rx_bytes'], 123456)
@@ -520,6 +567,7 @@ class CtlTests(unittest.TestCase):
         self.assertEqual(rt['killswitch_blocked'], 5)
         s91 = next(s for s in st['ssids'] if s['ssid'] == '91')
         self.assertTrue(s91['tunneled'])
+        self.assertTrue(s91['active'])
         self.assertTrue(s91['lanonly'])
         self.assertEqual(s91['stations'], 2)
 
@@ -535,8 +583,384 @@ class CtlTests(unittest.TestCase):
         self.r.add_iface('phy1-ap0', '91')
         (self.r.dir / 'nft_fail_bridge').write_text('1', encoding='utf-8')
         self.assertEqual(self.r.run('set', 'CampusGuest', '1').returncode, 3)
-        self.assertIn('校验失败', self.r.bridge_nft.read_text(encoding='utf-8'))
-        self.assertNotIn('table bridge wifi_wgtunnel {', self.r.bridge_nft.read_text(encoding='utf-8'))
+        self.assertEqual(self.r.bridge_nft.read_text(encoding='utf-8'), before_br)
+        statuses = {s['ssid']: s for s in json.loads(self.r.run('status').stdout)['ssids']}
+        self.assertTrue(statuses['91']['active'])
+        self.assertFalse(statuses['CampusGuest']['active'])
+
+    def test_unready_ap_does_not_block_ready_ap_or_last_removal(self):
+        self.assertEqual(self._configure_valid().returncode, 0)
+        self.r.add_iface('phy1-ap1', None)
+        result = self.r.run('set', '91', '1')
+        self.assertEqual(result.returncode, 5)
+        self.assertIn('未就绪', result.stderr.decode())
+        self.assertTrue(json.loads(self.r.run('status').stdout)['runtime']['wifi_pending'])
+        self.assertIn('phy1-ap0', (self.r.dir / 'bridge_active').read_text(encoding='utf-8'))
+        self.assertIn('iifname { "phy1-ap1" } meta mark set meta mark | 0x08000000',
+                      self.r.bridge_nft.read_text(encoding='utf-8'))
+        self.assertEqual(self.r.run('configure', 'keepalive=30').returncode, 5)
+        self.assertEqual(self.r.run('set', '91', '0').returncode, 0)
+        self.assertFalse((self.r.dir / 'bridge_active').exists())
+        self.assertNotIn('kill-switch', self.r.inet_nft.read_text(encoding='utf-8'))
+
+    def test_new_unknown_ap_is_held_only_until_identified_or_killswitch_disabled(self):
+        self.assertEqual(self._configure_valid().returncode, 0)
+        self.r.add_iface('phy1-ap0', None)
+        self.assertEqual(self.r.run('set', '91', '1').returncode, 5)
+        # 连续重试不能把临时标记误认成上次生效的隧道标记。
+        self.assertEqual(self.r.run('apply').returncode, 2)
+        bridge = self.r.bridge_nft.read_text(encoding='utf-8')
+        self.assertIn('iifname { "phy1-ap0" } meta mark set meta mark | 0x08000000', bridge)
+        self.assertNotIn('phy1-ap1', bridge)
+        self.assertNotIn('0x10000000', bridge)
+        self.assertIn('meta mark & 0x08000000 != 0 oifname != "br-lan" counter reject',
+                      self.r.inet_nft.read_text(encoding='utf-8'))
+        self.assertEqual(self.r.run('configure', 'killswitch=0').returncode, 5)
+        self.assertNotIn(b'0x08000000', self.r.bridge_nft.read_bytes())
+        self.assertNotIn(b'wait for SSID', self.r.inet_nft.read_bytes())
+        self.assertEqual(self.r.run('configure', 'killswitch=1').returncode, 5)
+        self.r.add_iface('phy1-ap0', '91')
+        status = json.loads(self.r.run('status').stdout)
+        self.assertTrue(status['runtime']['wifi_held'])
+        self.assertFalse(status['runtime']['bridge_active'])
+        self.assertTrue(next(s for s in status['ssids'] if s['ssid'] == '91')['pending'])
+        self.assertEqual(self.r.run('apply').returncode, 0)
+        self.assertIn(b'0x10000000', self.r.bridge_nft.read_bytes())
+        self.assertNotIn(b'0x08000000', self.r.bridge_nft.read_bytes())
+
+    def test_iwinfo_error_preserves_only_prior_mark_and_recovers(self):
+        self.assertEqual(self._configure_valid().returncode, 0)
+        self.assertEqual(self.r.run('set', '91', '1').returncode, 0)
+        (self.r.dir / 'iw/phy1-ap0').unlink()
+        self.assertEqual(self.r.run('set', 'CampusGuest', '1').returncode, 5)
+        both = (self.r.dir / 'bridge_active').read_text(encoding='utf-8')
+        self.assertIn('"phy1-ap0"', both)
+        self.assertIn('"phy1-ap1"', both)
+        self.assertNotIn('phy1-sta0', both)
+        self.r.add_iface('phy1-ap0', 'Renamed')
+        self.assertEqual(self.r.run('apply').returncode, 0)
+        recovered = (self.r.dir / 'bridge_active').read_text(encoding='utf-8')
+        self.assertNotIn('phy1-ap0', recovered)
+        self.assertIn('phy1-ap1', recovered)
+
+    def test_firewall_failure_restores_both_files_and_retries(self):
+        self.assertEqual(self._configure_valid().returncode, 0)
+        previous = self.r.bridge_nft.read_bytes(), self.r.inet_nft.read_bytes()
+        fail = self.r.dir / 'fw4_fail'
+        fail.touch()
+        self.assertEqual(self.r.run('set', '91', '1').returncode, 3)
+        self.assertEqual(previous, (self.r.bridge_nft.read_bytes(), self.r.inet_nft.read_bytes()))
+        status = json.loads(self.r.run('status').stdout)
+        self.assertTrue(status['runtime']['fw_pending'])
+        self.assertFalse(status['runtime']['killswitch_active'])
+        self.assertFalse(next(s for s in status['ssids'] if s['ssid'] == '91')['active'])
+        fail.unlink()
+        self.r.reset_calls()
+        self.assertEqual(self.r.run('apply').returncode, 0)
+        self.assertIn('phy1-ap0', (self.r.dir / 'bridge_active').read_text(encoding='utf-8'))
+        self.assertIn('kill-switch block WAN leak', (self.r.dir / 'inet_active').read_text(encoding='utf-8'))
+        self.assertFalse((self.r.dir / 'run/fw.pending').exists())
+        self.assertEqual(self.r.run('apply').returncode, 0)
+        self.assertEqual(self.r.calls().count('fw4 -q reload'), 1)
+
+    def test_ap_restart_keeps_marks_until_interfaces_return(self):
+        self.assertEqual(self._configure_valid().returncode, 0)
+        self.assertEqual(self.r.run('set', '91', '1').returncode, 0)
+        before = self.r.bridge_nft.read_bytes()
+        for iface in ('phy1-ap0', 'phy1-ap1'):
+            (self.r.dir / 'net' / iface / 'phy80211').rmdir()
+        self.assertEqual(self.r.run('apply').returncode, 2)
+        self.assertEqual(self.r.bridge_nft.read_bytes(), before)
+        self.r.add_iface('phy0-ap1', '91')
+        self.assertEqual(self.r.run('apply').returncode, 0)
+        self.assertIn(b'phy0-ap1', self.r.bridge_nft.read_bytes())
+        self.assertNotIn(b'phy1-ap0', self.r.bridge_nft.read_bytes())
+
+    def test_preselected_wifi_is_protected_even_if_interface_start_fails(self):
+        self.assertEqual(self.r.run('set', '91', '1').returncode, 0)
+        fail = self.r.dir / 'ifup_fail'
+        fail.touch()
+        self.assertEqual(self._configure_valid().returncode, 3)
+        self.assertIn(b'phy1-ap0', (self.r.dir / 'bridge_active').read_bytes())
+        self.assertIn(b'kill-switch block WAN leak', (self.r.dir / 'inet_active').read_bytes())
+        fail.unlink()
+        self.r.reset_calls()
+        self.assertEqual(self.r.run('apply').returncode, 0)
+        self.assertIn('ifup wgtunnel', self.r.calls())
+        self.assertFalse((self.r.dir / 'run/net.pending').exists())
+
+    def test_firewall_retry_when_only_uci_changed(self):
+        self.assertEqual(self.r.run('apply').returncode, 0)
+        fail = self.r.dir / 'fw4_fail'
+        fail.touch()
+        # 尚未选择任何 SSID。只有 UCI 区域变化，两份规则文件完全不变。
+        self.assertEqual(self._configure_valid().returncode, 3)
+        self.assertTrue((self.r.dir / 'run/fw.pending').exists())
+        self.r.reset_calls()
+        fail.unlink()
+        self.assertEqual(self.r.run('apply').returncode, 0)
+        self.assertIn('fw4 -q reload', self.r.calls())
+        self.assertNotIn('uci commit firewall', self.r.calls())
+        self.assertIn('ubus call network reload', self.r.calls())
+        self.assertFalse((self.r.dir / 'run/fw.pending').exists())
+
+    def test_existing_local_dns_guard_is_per_packet_and_only_for_tunnel(self):
+        rules = self.r.run('render-inet', '--force').stdout.decode()
+        guard = rules.split('chain wifi_wgtunnel_proxy_input {', 1)[1].split('}', 1)[0]
+        self.assertIn('type filter hook input priority filter - 19', guard)
+        scope = 'iifname "br-lan" meta mark & 0x40000000 == 0 meta mark & 0x18000000 != 0 '
+        self.assertIn(scope + 'udp dport 53 counter reject with icmpx type port-unreachable', guard)
+        self.assertIn(scope + 'tcp dport 53 counter reject with tcp reset', guard)
+        self.assertNotIn('ct state new', guard)
+        self.assertIn('dnat ip to 223.5.5.5:53', rules)
+
+    def test_unowned_sections_survive_disable_and_prevent_enable(self):
+        for section in [
+            'network.wgtunnel=interface\nnetwork.wgtunnel.proto=static',
+            'network.wgtunnel_peer=wireguard_wgtunnel\nnetwork.wgtunnel_peer.description=custom',
+            'network.wgtunnel_default=route', 'network.wgtunnel_mark=rule',
+            'firewall.wgtunnel=zone\nfirewall.wgtunnel.name=custom',
+            'firewall.lan_wgtunnel=forwarding', 'firewall.wifi_wgtunnel=include',
+        ]:
+            with self.subTest(section=section):
+                db = initial_uci_lines() + section + '\n'
+                for f in ('uci.db', 'uci.committed'):
+                    (self.r.dir / f).write_text(db, encoding='utf-8', newline='\n')
+                self.r.reset_calls()
+                before = self.r.uci()
+                self.assertEqual(self.r.run('apply').returncode, 0)
+                self.assertEqual(self.r.uci(), before)
+                result = self._configure_valid()
+                self.assertEqual(result.returncode, 3)
+                self.assertIn('同名配置', result.stderr.decode())
+                self.assertEqual(self.r.uci(), before)
+                self.assertFalse(set(self.r.calls()) & {
+                    'uci commit network', 'uci commit firewall', 'ifdown wgtunnel', 'ifup wgtunnel'})
+
+    def test_live_key_rotation_updates_both_configs_and_interface(self):
+        self.assertEqual(self._configure_valid().returncode, 0)
+        new_key = 'E' * 43 + '='
+        result = self.r.run('genkey', extra_env={'FAKE_WG_PRIV': new_key})
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual(json.loads(result.stdout), {'public_key': PUB_KEY})
+        self.assertEqual(self.r.uci()['wifi-wgtunnel.main.private_key'], new_key)
+        self.assertEqual(self.r.uci()['network.wgtunnel.private_key'], new_key)
+        self.assertEqual((self.r.dir / 'live_private_key').read_text(), new_key)
+        self.assertNotIn(new_key, '\n'.join(self.r.calls()))
+        self.assertNotIn(new_key, self.r.run('status').stdout.decode())
+        self.r.reset_calls()
+        self.assertEqual(self.r.run('apply').returncode, 0)
+        self.assertNotIn('ifup wgtunnel', self.r.calls())
+
+    def test_failed_key_rotation_restores_old_key(self):
+        self.assertEqual(self._configure_valid().returncode, 0)
+        for failure in ('wg_fail_once', 'fail_commit_wifi-wgtunnel', 'fail_commit_network'):
+            with self.subTest(failure=failure):
+                (self.r.dir / failure).touch()
+                result = self.r.run('genkey', extra_env={'FAKE_WG_PRIV': 'E' * 43 + '='})
+                self.assertEqual(result.returncode, 3)
+                self.assertEqual(result.stdout, b'')
+                self.assertEqual(self.r.uci()['wifi-wgtunnel.main.private_key'], PRIV_KEY)
+                self.assertEqual(self.r.uci()['network.wgtunnel.private_key'], PRIV_KEY)
+                self.assertEqual((self.r.dir / 'live_private_key').read_text(), PRIV_KEY)
+
+    def test_missing_one_radio_retains_protection_and_recovers(self):
+        self.assertEqual(self._configure_valid().returncode, 0)
+        self.assertEqual(self.r.run('set', '91', '1').returncode, 0)
+        (self.r.dir / 'net/phy1-ap0/phy80211').rmdir()
+        self.assertEqual(self.r.run('apply').returncode, 2)
+        bridge = (self.r.dir / 'bridge_active').read_text(encoding='utf-8')
+        self.assertIn('"phy1-ap0"', bridge)
+        self.assertNotIn('phy1-ap1', bridge)
+        self.assertTrue(json.loads(self.r.run('status').stdout)['runtime']['wifi_pending'])
+        self.r.add_iface('phy1-ap0', '91')
+        self.r.run('watch', extra_env={'WATCH_TICKS': '1'})
+        self.assertFalse((self.r.dir / 'run/wifi.pending').exists())
+        self.assertIn(b'phy1-ap0', (self.r.dir / 'bridge_active').read_bytes())
+
+    def test_watch_releases_unselected_ap_after_manual_iwinfo_failure(self):
+        self.assertEqual(self._configure_valid().returncode, 0)
+        self.assertEqual(self.r.run('set', '91', '1').returncode, 0)
+        (self.r.dir / 'iw/phy1-ap1').unlink()
+        self.assertEqual(self.r.run('apply').returncode, 2)
+        self.assertIn(b'pending SSID', (self.r.dir / 'bridge_active').read_bytes())
+        self.r.run('watch', extra_env={'WATCH_TICKS': '2'})
+        self.assertIn('sleep 12', self.r.calls())
+        self.r.add_iface('phy1-ap1', 'CampusGuest')
+        self.r.run('watch', extra_env={'WATCH_TICKS': '1'})
+        self.assertFalse((self.r.dir / 'run/wifi.pending').exists())
+        self.assertNotIn(b'phy1-ap1', (self.r.dir / 'bridge_active').read_bytes())
+        self.assertIn(b'phy1-ap0', (self.r.dir / 'bridge_active').read_bytes())
+        self.r.reset_calls()
+        self.r.run('watch', extra_env={'WATCH_TICKS': '2'})
+        self.assertFalse(any(c.startswith('nft ') for c in self.r.calls()))
+        self.assertIn('procd_set_param command /usr/libexec/wifi-wgtunnel/ctl watch',
+                      DEFAULTS.read_text(encoding='utf-8'))
+
+    def test_deselection_while_unidentified_does_not_retain_tunnel(self):
+        self.assertEqual(self._configure_valid().returncode, 0)
+        for ssid in ('91', 'CampusGuest'):
+            self.assertEqual(self.r.run('set', ssid, '1').returncode, 0)
+        self.r.add_iface('phy1-ap0', None)
+        self.assertEqual(self.r.run('set', '91', '0').returncode, 5)
+        rules = (self.r.dir / 'bridge_active').read_text(encoding='utf-8')
+        self.assertIn('iifname { "phy1-ap1" } meta mark set meta mark | 0x10000000', rules)
+        self.assertIn('iifname { "phy1-ap0" } meta mark set meta mark | 0x08000000', rules)
+        self.r.add_iface('phy1-ap0', '91')
+        ssids = json.loads(self.r.run('status').stdout)['ssids']
+        self.assertTrue(next(s for s in ssids if s['ssid'] == '91')['pending'])
+        self.r.run('watch', extra_env={'WATCH_TICKS': '1'})
+        self.assertNotIn(b'phy1-ap0', (self.r.dir / 'bridge_active').read_bytes())
+        self.assertFalse((self.r.dir / 'run/wifi.pending').exists())
+
+    def test_false_success_and_lost_live_rules_force_reload(self):
+        self.assertEqual(self._configure_valid().returncode, 0)
+        noop = self.r.dir / 'fw4_noop'
+        noop.touch()
+        self.assertEqual(self.r.run('set', '91', '1').returncode, 3)
+        self.assertTrue((self.r.dir / 'run/fw.pending').exists())
+        noop.unlink()
+        self.assertEqual(self.r.run('apply').returncode, 0)
+        self.assertFalse((self.r.dir / 'run/fw.pending').exists())
+        for file in ('bridge_active', 'inet_active'):
+            with self.subTest(table=file):
+                (self.r.dir / file).unlink()
+                self.r.reset_calls()
+                self.assertEqual(self.r.run('apply').returncode, 0)
+                self.assertEqual(self.r.calls().count('fw4 -q reload'), 1)
+                self.assertTrue((self.r.dir / file).exists())
+        self.r.reset_calls()
+        self.assertEqual(self.r.run('apply').returncode, 0)
+        self.assertNotIn('fw4 -q reload', self.r.calls())
+        noop.touch()
+        self.assertEqual(self.r.run('configure', 'tunnel_dns=192.0.2.53').returncode, 3)
+        self.assertTrue((self.r.dir / 'run/fw.pending').exists())
+        noop.unlink()
+        self.assertEqual(self.r.run('apply').returncode, 0)
+        self.assertIn(b'192.0.2.53', (self.r.dir / 'inet_active').read_bytes())
+
+    def test_readback_accepts_nft_counters_order_and_rejects_missing_guard(self):
+        self.assertEqual(self._configure_valid().returncode, 0)
+        for ssid in ('91', 'CampusGuest'):
+            self.assertEqual(self.r.run('set', ssid, '1').returncode, 0)
+        br = self.r.dir / 'bridge_active'
+        br.write_text(br.read_text(encoding='utf-8')
+                      .replace('"phy1-ap0", "phy1-ap1"', '"phy1-ap1", "phy1-ap0"')
+                      .replace('counter ', 'counter packets 24 bytes 1200 '), encoding='utf-8', newline='\n')
+        inet = self.r.dir / 'inet_active'
+        normalized = (inet.read_text(encoding='utf-8')
+                      .replace('counter ', 'counter packets 10 bytes 1024 ')
+                      .replace('dnat ip to', 'dnat to'))
+        inet.write_text(normalized, encoding='utf-8', newline='\n')
+        self.r.reset_calls()
+        self.assertEqual(self.r.run('apply').returncode, 0)
+        self.assertNotIn('fw4 -q reload', self.r.calls())
+        for rule in ('kill-switch block WAN leak', 'reject local UDP DNS', 'masquerade'):
+            with self.subTest(rule=rule):
+                self.r.reset_calls()
+                inet.write_text(''.join(s for s in normalized.splitlines(True) if rule not in s),
+                                encoding='utf-8', newline='\n')
+                self.assertEqual(self.r.run('apply').returncode, 0)
+                self.assertIn('fw4 -q reload', self.r.calls())
+                self.assertIn(rule, inet.read_text(encoding='utf-8'))
+
+    def test_description_is_not_proof_of_ownership(self):
+        db = initial_uci_lines() + (
+            'network.wgtunnel=interface\nnetwork.wgtunnel.proto=wireguard\n'
+            f'network.wgtunnel.private_key={PRIV_KEY}\n'
+            'network.wgtunnel_peer=wireguard_wgtunnel\n'
+            'network.wgtunnel_peer.description=wifi-wgtunnel\n'
+            f'network.wgtunnel_peer.public_key={PEER_KEY}\n')
+        for name in ('uci.db', 'uci.committed'):
+            (self.r.dir / name).write_text(db, encoding='utf-8', newline='\n')
+        before = self.r.uci()
+        self.assertEqual(self.r.run('apply').returncode, 0)
+        self.assertEqual(self._configure_valid().returncode, 3)
+        self.assertEqual(self.r.uci(), before)
+        self.assertNotIn('ifdown wgtunnel', self.r.calls())
+
+    def test_missing_managed_peer_can_still_disable_and_reenable(self):
+        self.assertEqual(self._configure_valid().returncode, 0)
+        for name in ('uci.db', 'uci.committed'):
+            f = self.r.dir / name
+            f.write_text(''.join(s for s in f.read_text().splitlines(True)
+                                 if not s.startswith('network.wgtunnel_peer')), newline='\n')
+        self.assertEqual(self.r.run('configure', 'enabled=0').returncode, 0)
+        for k in ('network.wgtunnel', 'network.wgtunnel_mark', 'network.wgtunnel_default',
+                  'firewall.wgtunnel', 'firewall.lan_wgtunnel'):
+            self.assertNotIn(k, self.r.uci())
+        self.assertEqual(self.r.run('configure', 'enabled=1').returncode, 0)
+
+    def test_disable_conflict_keeps_enabled_and_protects_replaced_section(self):
+        self.assertEqual(self._configure_valid().returncode, 0)
+        for name in ('uci.db', 'uci.committed'):
+            f = self.r.dir / name
+            f.write_text(f.read_text().replace('firewall.wgtunnel.name=wgtunnel',
+                                               'firewall.wgtunnel.name=userzone'), newline='\n')
+        before = self.r.uci()
+        self.r.reset_calls()
+        self.assertEqual(self.r.run('configure', 'enabled=0').returncode, 3)
+        self.assertEqual(self.r.uci(), before)
+        self.assertNotIn('ifdown wgtunnel', self.r.calls())
+        self.assertEqual(self.r.run('genkey').returncode, 3)
+
+    def test_disable_failure_rolls_back_and_blocks_pending_key_rotation(self):
+        self.assertEqual(self._configure_valid().returncode, 0)
+        self.assertEqual(self.r.run('set', '91', '1').returncode, 0)
+        for name in ('fw4_fail', 'fw4_noop', 'ifdown_fail', 'ifdown_noop', 'fail_commit_wifi-wgtunnel',
+                     'fail_commit_network', 'fail_commit_firewall'):
+            with self.subTest(failure=name):
+                failure = self.r.dir / name
+                failure.touch()
+                res = self.r.run('configure', 'enabled=0')
+                self.assertEqual(res.returncode, 3, res.stderr.decode())
+                self.assertEqual(self.r.uci()['wifi-wgtunnel.main.enabled'], '1')
+                self.assertIn('wifi-wgtunnel.main.enabled=1', (self.r.dir / 'uci.committed').read_text())
+                if name == 'fw4_fail':
+                    self.assertEqual(self.r.run('genkey').returncode, 3)
+                    self.assertNotIn('wg genkey', self.r.calls())
+                failure.unlink(missing_ok=True)
+                self.assertEqual(self.r.run('apply').returncode, 0)
+                self.assertIn(b'phy1-ap0', (self.r.dir / 'bridge_active').read_bytes())
+                self.assertEqual(self.r.uci()['network.wgtunnel.private_key'], PRIV_KEY)
+                self.assertEqual(self.r.uci()['firewall.wgtunnel.masq'], '1')
+                self.assertTrue((self.r.dir / 'net/wgtunnel').is_dir())
+
+    def test_switch_peer_without_psk_removes_both_persisted_copies(self):
+        self.assertEqual(self._configure_valid().returncode, 0)
+        self.assertEqual(self.r.run('configure', 'peer_public_key=' + 'E' * 43 + '=',
+                                    'clear_preshared_key=1').returncode, 0)
+        for key in ('wifi-wgtunnel.main.preshared_key', 'network.wgtunnel_peer.preshared_key'):
+            self.assertNotIn(key, self.r.uci())
+            self.assertNotIn(key, (self.r.dir / 'uci.committed').read_text(encoding='utf-8'))
+        self.assertFalse(json.loads(self.r.run('status').stdout)['config']['has_preshared_key'])
+        self.assertEqual(self.r.run('configure', 'clear_preshared_key=1').returncode, 0)
+
+    def test_network_pending_overrides_old_interface_and_handshake(self):
+        self.assertEqual(self._configure_valid().returncode, 0)
+        self.assertEqual(self.r.run('set', '91', '1').returncode, 0)
+        (self.r.dir / 'wg_dump').write_text(
+            f'{PRIV_KEY}\t{PUB_KEY}\t51820\toff\n'
+            f'{PEER_KEY}\t(none)\t1.2.3.4:51820\t0.0.0.0/0\t1700000000\t100\t200\t25\n',
+            encoding='utf-8', newline='\n')
+        failure = self.r.dir / 'ifup_fail'
+        failure.touch()
+        self.assertEqual(self.r.run('configure', 'endpoint_host=192.0.2.10').returncode, 3)
+        status = json.loads(self.r.run('status', extra_env={'FAKE_NOW': '1700000007'}).stdout)
+        self.assertTrue(status['runtime']['net_pending'])
+        self.assertEqual(status['runtime']['handshake_age'], 7)
+        self.assertFalse(next(s for s in status['ssids'] if s['ssid'] == '91')['active'])
+        self.assertEqual(self.r.run('genkey').returncode, 3)
+        self.assertFalse(json.loads(self.r.run('test').stdout)['ok'])
+        failure.unlink()
+        # ifup 成功返回但旧接口仍在时，同样不能清理 net.pending。
+        noop = self.r.dir / 'ifup_noop'
+        noop.touch()
+        self.assertEqual(self.r.run('apply').returncode, 3)
+        self.assertTrue((self.r.dir / 'run/net.pending').exists())
+        noop.unlink()
+        self.assertEqual(self.r.run('apply').returncode, 0)
+        self.assertFalse(json.loads(self.r.run('status').stdout)['runtime']['net_pending'])
 
     def test_connectivity_test_and_refresh_endpoint(self):
         self.assertEqual(self._configure_valid(host='wg.example.com').returncode, 0)
@@ -620,6 +1044,7 @@ class FileAndWorkflowTests(unittest.TestCase):
             'tests/test_wifi_wgtunnel.py',
             'tests/test_wifi_wgtunnel_web.cjs',
             'check-wgtunnel-combined.nft',
+            'unshare --net python3 tests/test_proxy_isolation.py --dns',
         ]:
             self.assertIn(token, wf, f'build.yml 缺少 {token}')
 
