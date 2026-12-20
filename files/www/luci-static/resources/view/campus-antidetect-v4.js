@@ -4,7 +4,7 @@
 'require ui';
 'require poll';
 
-// 校园网多设备反检测与诊断页（campus-antidetect-v3）
+// 校园网多设备反检测与诊断页（campus-antidetect-v4）
 // 文件名带版本号以绕过固件固定 mtime 导致的浏览器缓存；所有节点均经 E() 安全构造，避免直接 HTML 字符串拼接。
 var CTL = '/usr/libexec/campus-antidetect/ctl';
 
@@ -184,7 +184,7 @@ function buildDiagnostics(st) {
 	} else if (!cfg.enabled || !cfg.ua_rewrite) {
 		rows.push({ level: 'muted', name: '明文 HTTP UA 改写', summary: '未开启（默认）', detail: '默认关闭以避免透明代理重建 80/8080 连接暴露 Linux 协议栈；仅在怀疑明文 HTTP UA 触发多设备限制时按需开启。' });
 	} else if (!rt.uaproxy_installed) {
-		rows.push({ level: 'error', name: '明文 HTTP UA 改写', summary: '缺少程序', detail: '未找到 /usr/sbin/campus-uaproxy，请刷入完整 v2.17.5 固件。' });
+		rows.push({ level: 'error', name: '明文 HTTP UA 改写', summary: '缺少程序', detail: '未找到 /usr/sbin/campus-uaproxy，请刷入完整 v2.17.6 固件。' });
 	} else if (!rt.uaproxy_running) {
 		rows.push({ level: 'warn', name: '明文 HTTP UA 改写', summary: '进程未运行（已自动跳过重定向防断流）', detail: '请点击「立即重新应用」拉起 campus-uaproxy。' });
 	} else {
@@ -200,12 +200,14 @@ function buildDiagnostics(st) {
 	// 5. DNS 与上游 DoH
 	if (rt.dns_reload_pending || (rt.dnsmasq_noresolv && !rt.doh_healthy)) {
 		rows.push({ level: 'error', name: 'DNS 与上游加密 DoH', summary: 'DNS 上游未确认可用', detail: '请检查 dnsmasq 配置和代理状态，普通 DNS 回退尚未确认。' });
-	} else if (!cfg.enabled || !cfg.upstream_doh) {
+	} else if (!cfg.enabled) {
+		rows.push({ level: 'muted', name: 'DNS 与上游加密 DoH', summary: '总开关已关闭', detail: '当前未启用任何 DNS 反检测规则。' });
+	} else if (!cfg.upstream_doh) {
 		rows.push({
-			level: cfg.doh_block ? 'ok' : 'warn',
+			level: 'ok',
 			name: 'DNS 与上游加密 DoH',
-			summary: cfg.doh_block ? '客户端 DoH 已拦，上游为校园 DNS（默认）' : '仅做 53 重定向',
-			detail: '当前 WAN DNS：' + ((rt.wan_dns && rt.wan_dns.length) ? rt.wan_dns.join(', ') : '未获取') + '。默认直连校园网 DNS，避免无校内 DNS 解析被判代理。'
+			summary: cfg.doh_block ? '客户端 DoH 已拦，上游为校园 DNS' : '53 重定向，放行客户端 DoH（默认）',
+			detail: '当前 WAN DNS：' + ((rt.wan_dns && rt.wan_dns.length) ? rt.wan_dns.join(', ') : '未获取') + '。默认直连校园网 DNS 且放行客户端 DoH，避免代理/VPN 或浏览器触发 DoH 重试与明文 DNS 风暴。'
 		});
 	} else if (!rt.doh_installed) {
 		rows.push({ level: 'warn', name: 'DNS 与上游加密 DoH', summary: '未安装 https-dns-proxy', detail: '已回退普通上游 DNS 以防断网。' });
@@ -465,7 +467,7 @@ return view.extend({
 
 			E('h4', { 'style': 'margin-top:16px' }, [ '2. DNS、DoH 拦截与上游加密 DNS' ]),
 			this.makeRow('强制 LAN DNS 重定向', this.makeCheckbox('dns_redirect', '劫持 LAN 53 端口 TCP/UDP 到路由器 dnsmasq')),
-			this.makeRow('拦截客户端 DoH / 私密中继', this.makeCheckbox('doh_block', '拦截常见公共 DoH 域名与解析器 443 端口，下发 Firefox/iCloud 禁用金丝雀'), '防止手机/浏览器绕过路由器 DNS。'),
+			this.makeRow('拦截客户端 DoH / 私密中继', this.makeCheckbox('doh_block', '拦截常见公共 DoH 域名与解析器 443 端口，下发 Firefox/iCloud 禁用金丝雀（默认关）'), '仅在确认终端绕过路由器 DNS 暴露多系统时开启；若电脑或手机使用代理/VPN 客户端，请保持关闭，否则会阻断其 DoH 并引发高并发重试与校园 DNS 风暴。'),
 			this.makeRow('路由器上游加密 DNS（DoH）', this.makeCheckbox('upstream_doh', '启用 https-dns-proxy 加密路由器出站 DNS 查询（实验项，默认关）'), '开启后会绕过校园网 DNS，部分校园网网关会把「无校内 DNS 解析 + 直连公网 DoH」识别为代理行为；仅在怀疑上游明文 DNS 识别多系统域名时按需开启。'),
 			this.makeRow('上游 DoH 服务商', this.makeSelect('upstream_doh_provider', [
 				[ 'alidns',     '阿里 DNS（dns.alidns.com，单上游推荐）' ],

@@ -1,6 +1,6 @@
 # 校园网反检测与多设备伪装（campus-antidetect）
 
-对应固件版本：v2.17.5。管理入口：LuCI **「网络 → 防检测与诊断」**；命令行：`/usr/libexec/campus-antidetect/ctl`。
+对应固件版本：v2.17.6。管理入口：LuCI **「网络 → 防检测与诊断」**；命令行：`/usr/libexec/campus-antidetect/ctl`。
 
 ## 为什么需要分层开关与实时诊断
 
@@ -16,7 +16,7 @@
 | TCP MSS / DSCP | Windows(1460) / iOS(1440) / Android(1400) 与多类 QoS 标记混杂 | WAN 出向 SYN MSS 统一 clamp 到 `rt mtu`，DSCP 统一 CS0（保留 ECN） | `mss_clamp`、`dscp_normalize` |
 | 流卸载旁路 | 开启软/硬件 `flow_offloading` 会使已建立流跳过 nftables 改写 | 默认强制关闭 `flow_offloading` 与 `flow_offloading_hw`，并在 LuCI 自检红字告警 | `disable_offload` |
 | IPv6 泄漏 | 仅关 RA/DHCPv6 挡不住终端静态或缓存 IPv6 地址出网 | 转发链显式丢弃 `br-lan → WAN` IPv6 流量，并联动关闭 LAN RA/DHCPv6 | `ipv6_block` / `campus_ipv6_block` |
-| 客户端 DNS / DoH 旁路 | 硬编码 8.8.8.8、DoT 853、DoH 443、iCloud 私密中继绕过路由器 | 53 端口重定向到 `dnsmasq`、阻断 853、阻断公共 DoH 域名与解析器 443 IP、下发 Firefox/iCloud/DDR 禁用金丝雀 | `dns_redirect`、`doh_block`、`leak_block` |
+| 客户端 DNS / DoH 旁路 | 硬编码 8.8.8.8、DoT 853、DoH 443、iCloud 私密中继绕过路由器 | 53 端口重定向到 `dnsmasq`、阻断 853；客户端 DoH 拦截默认关闭（避免阻断代理/VPN 的 DoH 引发重试与明文校园 DNS 风暴），按需或严格档可启用公共 DoH 域名/443 IP 拦截及 Firefox/iCloud/DDR 禁用金丝雀 | `dns_redirect`、`doh_block`、`leak_block` |
 | 上游明文 DNS 多系统特征 | 上游 DNS 同时看到 Apple、MIUI/Android、Windows 探测域名 | 默认直连校园网 DHCP DNS（避免「无校内 DNS 解析 + 直连公网 DoH」被防代理网关误判）；内置 `https-dns-proxy`（默认单上游阿里 DNS，可选腾讯/双上游）供按需开启，校内例外域名（如 `edu.cn`）自动随 WAN DHCP 直连校园 DNS | `upstream_doh`、`doh_bypass_domains` |
 | 明文 HTTP User-Agent 混杂 | 手机/电脑 App 明文 HTTP 同时出现 Android / iPhone / Windows UA | 默认关闭（避免透明代理以路由器 Linux 协议栈重建 80/8080 连接导致单设备出现双 OS 协议栈）；按需开启零依赖 Go 透明代理 `campus-uaproxy`（监听 `:10880`），改写外网 80/8080 明文 HTTP 的 `User-Agent` 并剥离 `Sec-CH-UA*` / `X-Requested-With`，非 HTTP 自动零修改透传，自动绕过内网段与认证地址，尊重「WiFi 仅内网」 | `ua_rewrite`、`ua_preset`、`ua_ports` |
 | QUIC / 发现协议 / NTP | UDP/443 QUIC、NetBIOS/SMB/SSDP/mDNS/LLMNR、ICMP 时间戳、多设备 NTP | QUIC 用 `reject` 触发浏览器毫秒级回退 TCP；封锁局域网发现协议与 ICMP 13/14；123 重定向到本机 `ntpd` | `quic_block`、`leak_block`、`ntp_redirect` |

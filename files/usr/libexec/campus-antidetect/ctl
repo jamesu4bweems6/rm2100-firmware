@@ -41,6 +41,8 @@ LOCK_FILE=${CAMPUS_AD_LOCK:-/var/lock/campus-antidetect.lock}
 
 DEFAULT_UA_WINDOWS='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36'
 DEFAULT_UA_MACOS='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36'
+CAMPUS_NFT_CHAINS='campus_tcpts_strip campus_ttl_postrouting campus_ipid_postrouting campus_dscp_postrouting campus_mss_clamp campus_ipv6_block campus_synrate campus_flowcap campus_leak_block campus_quic_block campus_doh_block campus_stun_block campus_dns_redirect campus_ntp_redirect campus_uaproxy_redirect'
+CAMPUS_NFT_SETS='campus_flowtab4 campus_doh_ips4 campus_uaproxy_bypass4'
 
 log() {
 	logger -t campus-antidetect "$*" 2>/dev/null
@@ -147,7 +149,7 @@ load_cfg() {
 	STUN_BLOCK=0
 	IGMP_BLOCK=0
 	DNS_REDIRECT=1
-	DOH_BLOCK=1
+	DOH_BLOCK=0
 	UPSTREAM_DOH=0
 	UPSTREAM_DOH_PROVIDER=alidns
 	DOH_BYPASS_DOMAINS='edu.cn'
@@ -533,6 +535,26 @@ validate_nft_file() {
 	return $rc
 }
 
+# fw4 reload 执行 flush table inet fw4，会清空被移除链里的规则，但不会删除空链壳与空集合。
+# 重载成功后清理已不在 $NFT_FILE 中的本模块残留空链与空集合，避免空挂钩开销和状态误报。
+prune_stale_nft() {
+	live=$(nft list table inet fw4 2>/dev/null) || return 0
+	[ -n "$live" ] || return 0
+	live_chains=$(printf '%s\n' "$live" | awk '/^[[:space:]]*chain campus_[a-z0-9_]+[[:space:]]*\{/ { print $2 }')
+	live_sets=$(printf '%s\n' "$live" | awk '/^[[:space:]]*set campus_[a-z0-9_]+[[:space:]]*\{/ { print $2 }')
+	for ch in $live_chains; do
+		case " $CAMPUS_NFT_CHAINS " in *" $ch "*) ;; *) continue ;; esac
+		grep -q "^chain $ch " "$NFT_FILE" 2>/dev/null && continue
+		nft flush chain inet fw4 "$ch" >/dev/null 2>&1 || true
+		nft delete chain inet fw4 "$ch" >/dev/null 2>&1 || true
+	done
+	for st in $live_sets; do
+		case " $CAMPUS_NFT_SETS " in *" $st "*) ;; *) continue ;; esac
+		grep -q "^set $st " "$NFT_FILE" 2>/dev/null && continue
+		nft delete set inet fw4 "$st" >/dev/null 2>&1 || true
+	done
+}
+
 apply_nft() (
 	is_boot=0
 	mode_ua=auto
@@ -598,6 +620,9 @@ apply_nft() (
 		fi
 		rm -f "$RUN_DIR/fw.pending"
 		warn_resolved "防火墙重载失败"
+	fi
+	if [ "$is_boot" = 0 ]; then
+		prune_stale_nft
 	fi
 	if grep -q '^chain campus_uaproxy_redirect ' "$NFT_FILE" 2>/dev/null; then
 		warn_resolved "campus-uaproxy 启动未就绪"
@@ -1098,7 +1123,7 @@ set campus-antidetect.main.flowcap_enable='0'
 set campus-antidetect.main.stun_block='0'
 set campus-antidetect.main.igmp_block='0'
 set campus-antidetect.main.dns_redirect='1'
-set campus-antidetect.main.doh_block='1'
+set campus-antidetect.main.doh_block='0'
 set campus-antidetect.main.upstream_doh='0'
 set campus-antidetect.main.ua_rewrite='0'
 commit campus-antidetect
@@ -1228,21 +1253,27 @@ json_bool() {
 }
 
 read_nft_counters() {
-	# 单次 nft 调用聚合全部 campus_* 链的命中包计数与加载状态
+	# 单次 nft 调用聚合全部 campus_* 链的命中包计数与加载状态。
+	# 仅当链内存在实际规则行（非 hook 声明/注释/空行）时才视为 loaded，避免 fw4 reload 留下的空链壳误报。
 	nft list table inet fw4 2>/dev/null | awk '
 		/^[[:space:]]*chain campus_[a-z0-9_]+[[:space:]]*\{/ {
 			cur = $2
 			sub(/^campus_/, "", cur)
-			loaded[cur] = 1
 			if (!(cur in pkts)) pkts[cur] = 0
 			next
 		}
 		cur != "" && /^[[:space:]]*\}/ { cur = ""; next }
-		cur != "" && /counter packets [0-9]+/ {
-			line = $0
-			sub(/.*counter packets /, "", line)
-			sub(/[^0-9].*/, "", line)
-			pkts[cur] += (line + 0)
+		cur != "" {
+			if ($0 ~ /^[[:space:]]*($|#)/) next
+			if ($0 ~ /^[[:space:]]*type[[:space:]]+[a-z]+[[:space:]]+hook[[:space:]]+/) next
+			if ($0 ~ /^[[:space:]]*comment[[:space:]]+"/) next
+			loaded[cur] = 1
+			if ($0 ~ /counter packets [0-9]+/) {
+				line = $0
+				sub(/.*counter packets /, "", line)
+				sub(/[^0-9].*/, "", line)
+				pkts[cur] += (line + 0)
+			}
 		}
 		END {
 			split("ttl_postrouting tcpts_strip ipid_postrouting dscp_postrouting mss_clamp ipv6_block synrate flowcap leak_block quic_block doh_block stun_block dns_redirect ntp_redirect uaproxy_redirect", arr, " ")

@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const source = fs.readFileSync(path.join(__dirname, '../files/www/luci-static/resources/view/campus-antidetect-v3.js'), 'utf8');
+const source = fs.readFileSync(path.join(__dirname, '../files/www/luci-static/resources/view/campus-antidetect-v4.js'), 'utf8');
 const page = new Function('view', 'E', source)(
     { extend: obj => obj },
     (tag, attrs, children) => ({ tag, attrs: attrs || {}, children: children || [] })
@@ -74,3 +74,14 @@ for (const now of [1000, 1001, undefined]) {
 }
 assert.match(portalBadge({ state: 'cooldown' }, 1001).style, /#fce8e6/);
 assert.match(portalBadge({ state: 'night_pause', until: 1000 }, 1001).text, /夜间暂停中/);
+
+const defaultTree = page.renderDiagnosticsBox({
+    config: { enabled: true, doh_block: false, upstream_doh: false, ua_rewrite: false, ttl_mode: '128', ipid_mode: 'inc' },
+    runtime: { wan_dns: [ '10.1.1.10' ] },
+    counters: { ttl_postrouting: { loaded: true, packets: 10 }, ipid_postrouting: { loaded: true, packets: 10 } },
+    portal: { state: 'online' }
+});
+const defaultText = flattenText(defaultTree);
+assert.match(defaultText, /放行客户端 DoH（默认）/);
+const dnsBadge = findSpans(defaultTree).find(s => /放行客户端 DoH/.test(s.text));
+assert.ok(dnsBadge && /#e6f4ea/.test(dnsBadge.style), 'default doh_block=0 should display green ok badge');

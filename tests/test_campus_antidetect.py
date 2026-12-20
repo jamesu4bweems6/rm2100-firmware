@@ -26,7 +26,7 @@ INIT_AD = ROOT / 'files/etc/init.d/campus-antidetect'
 HOTPLUG = ROOT / 'files/etc/hotplug.d/iface/60-campus-antidetect'
 DEFAULTS = ROOT / 'files/etc/uci-defaults/87-campus-antidetect'
 BANNER = ROOT / 'files/etc/uci-defaults/99-campus-fix-banner'
-VIEW = ROOT / 'files/www/luci-static/resources/view/campus-antidetect-v3.js'
+VIEW = ROOT / 'files/www/luci-static/resources/view/campus-antidetect-v4.js'
 MENU = ROOT / 'files/usr/share/luci/menu.d/luci-app-campus-antidetect.json'
 ACL = ROOT / 'files/usr/share/rpcd/acl.d/luci-app-campus-antidetect.json'
 UCITRACK = ROOT / 'files/usr/share/ucitrack/campus-antidetect.json'
@@ -376,8 +376,15 @@ class AntidetectCtlTests(unittest.TestCase):
         self.assertNotIn('campus_tcpts_strip', text, '默认平衡档不应启用会填入 10+ 连续 NOP 的 SYN 时间戳剥离')
         self.assertIn('iifname "br-lan" oifname != "lo" oifname != "br-lan" meta nfproto ipv6 counter drop', text)
         self.assertIn('udp dport 443 counter reject', text)
-        self.assertIn('set campus_doh_ips4', text)
+        self.assertNotIn('set campus_doh_ips4', text, '默认平衡档不应拦截客户端 DoH，以免破坏代理/VPN 并引发重试风暴')
+        self.assertNotIn('campus_doh_block', text)
         self.assertNotIn('campus_uaproxy_redirect', text, '默认平衡档及未运行 uaproxy 时绝不能写入 80 重定向')
+        dns_res = self.r.run('render-dnsmasq')
+        self.assertEqual(dns_res.returncode, 0, dns_res.stderr.decode())
+        dns_text = dns_res.stdout.decode('utf-8')
+        self.assertEqual(dns_text, DEFAULT_DNSMASQ.read_text(encoding='utf-8'),
+                         '仓库预渲染的 90-campus-antidetect.conf 必须与默认配置输出完全一致')
+        self.assertNotIn('address=/dns.alidns.com/', dns_text)
 
     def test_default_apply_is_low_noise_and_neutralizes_stock_doh_on_boot(self):
         r = self.r
@@ -438,6 +445,7 @@ class AntidetectCtlTests(unittest.TestCase):
         self.assertIn('meta mark & 0x40000000 == 0 ip daddr != @campus_uaproxy_bypass4 tcp dport { 80, 8080 } ct mark set ct mark | 0x20000000 counter redirect to :10880', text)
 
     def test_apply_disables_offload_and_starts_services_and_upstream_doh(self):
+        self.r.set_uci('campus-antidetect.main.doh_block', '1')
         self.r.set_uci('campus-antidetect.main.ua_rewrite', '1')
         self.r.set_uci('campus-antidetect.main.upstream_doh', '1')
         self.r.set_uci('campus-antidetect.main.upstream_doh_provider', 'cn')
@@ -854,6 +862,72 @@ class AntidetectCtlTests(unittest.TestCase):
         self.assertIsInstance(data['now'], int)
         self.assertGreater(data['now'], 0)
 
+    def test_empty_zombie_chains_not_loaded_and_pruned_after_reload(self):
+        r = self.r
+        (r.dir / 'nft_table_out').write_text(
+            'table inet fw4 {\n'
+            '\tset campus_flowtab4 {\n'
+            '\t\ttype ipv4_addr\n'
+            '\t}\n'
+            '\tset campus_uaproxy_bypass4 {\n'
+            '\t\ttype ipv4_addr\n'
+            '\t}\n'
+            '\tchain campus_ttl_postrouting {\n'
+            '\t\ttype filter hook postrouting priority mangle + 10; policy accept;\n'
+            '\t\toifname != "lo" oifname != "br-lan" ip ttl set 128 counter packets 42 bytes 3360\n'
+            '\t}\n'
+            '\tchain campus_uaproxy_redirect {\n'
+            '\t\ttype nat hook prerouting priority dstnat + 7; policy accept;\n'
+            '\t}\n'
+            '\tchain campus_tcpts_strip {\n'
+            '\t\ttype filter hook postrouting priority mangle + 8; policy accept;\n'
+            '\t}\n'
+            '\tchain campus_flowcap {\n'
+            '\t\ttype filter hook forward priority filter - 7; policy accept;\n'
+            '\t}\n'
+            '\tchain wifi_lanonly_forward {\n'
+            '\t\ttype filter hook forward priority filter - 20; policy accept;\n'
+            '\t}\n'
+            '\tchain campus_custom_other {\n'
+            '\t\ttype filter hook forward priority filter; policy accept;\n'
+            '\t}\n'
+            '}\n', encoding='utf-8', newline='\n')
+
+        # 1) 仅有 hook 声明而无规则的空链壳不得误判为 loaded
+        st = json.loads(r.run('status').stdout.decode('utf-8'))
+        self.assertEqual(st['counters']['ttl_postrouting'], {'loaded': True, 'packets': 42})
+        self.assertEqual(st['counters']['uaproxy_redirect'], {'loaded': False, 'packets': 0})
+        self.assertEqual(st['counters']['tcpts_strip'], {'loaded': False, 'packets': 0})
+        self.assertEqual(st['counters']['flowcap'], {'loaded': False, 'packets': 0})
+
+        # 2) fw4 reload 失败时不得删链
+        (r.dir / 'fw4_fail').touch()
+        (r.dir / 'firewall_fail').touch()
+        r.reset_calls()
+        self.assertEqual(r.run('profile', 'balanced').returncode, 3)
+        self.assertFalse(any(c.startswith('nft delete ') for c in r.calls()))
+        (r.dir / 'fw4_fail').unlink()
+        (r.dir / 'firewall_fail').unlink()
+
+        # 3) 切回 balanced 成功后自动删除已移除的本模块空链和空集合，且先删链后删集合，不误删无关链
+        r.reset_calls()
+        res = r.run('profile', 'balanced')
+        self.assertEqual(res.returncode, 0, res.stderr.decode())
+        calls = r.calls()
+        self.assertIn('nft flush chain inet fw4 campus_uaproxy_redirect', calls)
+        self.assertIn('nft delete chain inet fw4 campus_uaproxy_redirect', calls)
+        self.assertIn('nft delete chain inet fw4 campus_tcpts_strip', calls)
+        self.assertIn('nft delete chain inet fw4 campus_flowcap', calls)
+        self.assertIn('nft delete set inet fw4 campus_uaproxy_bypass4', calls)
+        self.assertIn('nft delete set inet fw4 campus_flowtab4', calls)
+        self.assertLess(calls.index('nft delete chain inet fw4 campus_uaproxy_redirect'),
+                        calls.index('nft delete set inet fw4 campus_uaproxy_bypass4'))
+        self.assertLess(calls.index('nft delete chain inet fw4 campus_flowcap'),
+                        calls.index('nft delete set inet fw4 campus_flowtab4'))
+        self.assertNotIn('nft delete chain inet fw4 campus_ttl_postrouting', calls)
+        self.assertNotIn('nft delete chain inet fw4 wifi_lanonly_forward', calls)
+        self.assertNotIn('nft delete chain inet fw4 campus_custom_other', calls)
+
 
 class FileAndWorkflowTests(unittest.TestCase):
     def test_portal_status_path_matches_actual_writer(self):
@@ -941,7 +1015,7 @@ start_service
         self.assertIn('python3 tests/test_campus_antidetect.py', build)
         self.assertIn('--render-strict', build)
         self.assertIn('unshare --net python3 tests/test_proxy_isolation.py', build)
-        self.assertIn('www/luci-static/resources/view/campus-antidetect-v3.js', build)
+        self.assertIn('www/luci-static/resources/view/campus-antidetect-v4.js', build)
 
 
 def render_strict(target):

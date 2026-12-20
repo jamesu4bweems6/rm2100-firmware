@@ -3,7 +3,7 @@
 红米 RM AC2100（MediaTek MT7621A，128MB RAM / 16MB flash）专用 OpenWrt 固件，
 内置**校园网多设备检测规避**套件，通过 GitHub Actions 云端构建，本机无需 Linux 环境。
 
-**当前固件版本：v2.17.5**（刷入后 `cat /etc/campus-fix-version` 查询；LuCI 页脚也显示 `campus-fix vX.Y.Z`）
+**当前固件版本：v2.17.6**（刷入后 `cat /etc/campus-fix-version` 查询；LuCI 页脚也显示 `campus-fix vX.Y.Z`）
 
 **防检测与诊断中心**：LuCI「网络 → 防检测与诊断」统一开关各层多设备反检测规则（TTL/IP-ID/TCP Timestamp 剥离/IPv6 显式阻断/DoH 拦截/上游加密 DNS/明文 HTTP User-Agent 透明改写/流卸载检查），支持一键切换兼容/平衡/严格档位、查看实时规则命中与原始多系统 UA 统计，便于在未知检测机制下逐层排查。详见 [防检测中心说明](docs/campus-antidetect.md)。
 
@@ -23,7 +23,7 @@
 | DSCP/QoS 相关性 | WAN 出方向 DSCP 归一 CS0（ECN 保留） | 同文件 `campus_dscp_postrouting` |
 | 流卸载旁路 | 强制关闭软件/硬件 `flow_offloading` 与 `flow_offloading_hw`，并在 LuCI 自检告警 | `87-campus-antidetect` / `ctl` |
 | QUIC/HTTP3 逃逸 | 转发层 REJECT `br-lan → WAN` UDP/443，强制浏览器毫秒级回退 TCP TLS | `10-campus-antidetect.nft` `campus_quic_block` |
-| DNS 旁路与 DoH | LAN 53 重定向到 dnsmasq；拦截公共 DoH 域名与解析器 443 IP，下发 Firefox/iCloud/DDR 禁用金丝雀 | `campus_dns_redirect` / `campus_doh_block` / `90-campus-antidetect.conf` |
+| DNS 旁路与 DoH | LAN 53 重定向到 dnsmasq；客户端 DoH 拦截默认关闭（兼容代理/VPN，避免重试风暴），可按需在严格档或单项开关启用公共 DoH 域名/443 IP 拦截及禁用金丝雀 | `campus_dns_redirect` / `campus_doh_block` / `90-campus-antidetect.conf` |
 | 上游明文 DNS 多系统特征 | 默认直连校园网 DHCP DNS（避免无校内 DNS 解析被判代理）；内置 `https-dns-proxy`（默认单上游阿里 DNS，可选双上游）供 LuCI 按需开启，校内例外域名（`edu.cn` 等）自动直连 WAN DNS | `campus-antidetect/ctl` / `60-campus-antidetect` |
 | 明文 HTTP UA 混杂 | 默认关闭（避免透明代理在单设备下暴露路由器 Linux 协议栈）；内置零依赖 Go 透明代理 `campus-uaproxy` 供 LuCI 按需开启，改写外网 80/8080 明文 HTTP `User-Agent` 并剥离 `Sec-CH-UA*`/`X-Requested-With`，非 HTTP 自动透传，尊重「WiFi 仅内网」 | `cmd/campus-uaproxy` / `campus_uaproxy_redirect` |
 | DoT 与网络发现泄漏 | DoT(853)、NetBIOS/SMB/SSDP/WS-Disc/mDNS/LLMNR、ICMP 时间戳 13/14 出方向 DROP（严格档含 IGMP/STUN） | `10-campus-antidetect.nft` `campus_leak_block` |
@@ -133,7 +133,7 @@
 ## 使用方法
 
 1. **构建**：本仓库已配好 Actions。进 **Actions → Build RM AC2100 OpenWrt
-   firmware → Run workflow**，默认参数（24.10.2 + LuCI + Argon 主题 + 简体中文 + v2.17.5）直接 Run，
+   firmware → Run workflow**，默认参数（24.10.2 + LuCI + Argon 主题 + 简体中文 + v2.17.6）直接 Run，
    约 3-5 分钟出包。可调输入：
    - `openwrt_version`：OpenWrt 底包版本
    - `include_luci`：是否带 LuCI（false = 纯 CLI，省内存）
@@ -165,7 +165,7 @@
 ## 首次进系统检查清单
 
 ```
-cat /etc/campus-fix-version        # 默认应显示 2.17.5
+cat /etc/campus-fix-version        # 默认应显示 2.17.6
 /usr/libexec/campus-antidetect/ctl status          # 当前配置、运行状态和告警
 nft list chain inet fw4 campus_ttl_postrouting     # counter 在涨 = TTL 归一生效
 nft list chain inet fw4 campus_quic_block          # reject 计数记录 UDP/443 请求
@@ -218,7 +218,7 @@ files/
 ├── etc/init.d/campus-uaproxy        # 明文 HTTP 代理
 ├── etc/hotplug.d/iface/60-campus-antidetect  # WAN DNS 变化时刷新
 ├── usr/libexec/campus-antidetect/ctl  # 配置、回退和诊断
-├── www/luci-static/resources/view/campus-antidetect-v3.js  # LuCI 诊断页
+├── www/luci-static/resources/view/campus-antidetect-v4.js  # LuCI 诊断页
 ├── etc/init.d/campus-portal         # 校园网认证服务
 ├── etc/config/campusauth            # 本机凭据与运行计划
 ├── usr/share/campus-portal/         # 门户协议、HTTP 会话与调度
@@ -313,6 +313,7 @@ files/
 | v2.17.3 | 门户在线缓存 10 分钟后重新核对会话，自动登录前复查运行时段和星期，重试间隔最长一小时。DoH 巡检逐端口核对监听进程，按开机时长调度，关闭服务失败时报告具体原因。补充六项回归测试。 |
 | v2.17.4 | 修复校园网「代理行为、禁用认证」应答含非标准返回码或非 JSON 正文时被误判为 `bad_reply` 导致封禁期继续重试的问题（入口页直出封禁提示亦进入静默冷却）；在线门户复核改为 45～75 分钟随机有效期以降低稳态探测频次；诊断页升级至 `campus-antidetect-v3.js` 补齐全部认证状态中文提示并修正异常状态配色（不再将 `bad_reply` 标绿）；默认 NTP 列表移除 `time.apple.com` 改用 `ntp1.tencent.com`。 |
 | v2.17.5 | 校园网认证按服务器提示完整等待，支持复合时长、超过 24 小时的限制和 HTTP 403 中的转义消息。维护提示和页面倒计时不再误触发冷却。临时服务故障会自动重试，明确的账号密码错误仍暂停。诊断页按路由器时间显示冷却是否到期。 |
+| v2.17.6 | 默认档（`balanced`）与初始规则关闭客户端 DoH 拦截（`doh_block=0`，仅严格档或手动开启），避免终端使用代理/VPN 时因 DoH 被拒引发重试与校园 DNS 风暴；修复 `fw4 reload` 后已移除的 `campus_*` 空链/空集合残留在内核表导致「重定向仍在，代理未监听」红字误报的 Bug；诊断页升级至 `campus-antidetect-v4.js`。 |
 
 ## 源码回归验证
 
