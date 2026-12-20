@@ -1,6 +1,6 @@
 # 校园网反检测与多设备伪装（campus-antidetect）
 
-对应固件版本：v2.17.6。管理入口：LuCI **「网络 → 防检测与诊断」**；命令行：`/usr/libexec/campus-antidetect/ctl`。
+对应固件版本：v2.18.0。管理入口：LuCI **「网络 → 防检测与诊断」**；命令行：`/usr/libexec/campus-antidetect/ctl`。
 
 ## 为什么需要分层开关与实时诊断
 
@@ -36,7 +36,7 @@
 1. 进入 LuCI **「网络 → 防检测与诊断」**，确认自检表正常（重点核对流卸载关闭、`fw4guard` 正常、TTL/IP-ID 计数在增长）。
 2. 默认「平衡推荐」仅启用纯网络层防检测基线；先用单台常用电脑稳定验证，再逐步接入第二台设备。
 3. 若仅多设备在线时触发限制，再逐项单独试开「透明 HTTP UA 改写」「上游加密 DNS」或「TCP Timestamp 剥离」（避免一次全开导致单设备就暴露双协议栈或连续 NOP 特征）；若校园网绑定单机 MAC，可在「网络 → 校园网 MAC」克隆常用电脑 MAC（**注意：进入封禁冷却期后切勿反复重试或频繁换 MAC**）。
-4. 若严格档下纯 HTTPS/微信使用仍被踢，说明检测点可能已上升到 TLS ClientHello（JA3/JA4）或微信/QQ/抖音私有协议层，纯路由器本地改包无法遮蔽加密载荷内部特征，需要配合外部加密隧道分流（配置中已预留 `ext_gate_enabled` / `ext_socks_upstream` 字段，参考 [anti-detection-reference.md](anti-detection-reference.md)）。
+4. 若严格档下纯 HTTPS/微信或手机连 Wi-Fi 仍被踢，说明检测点可能已上升到 TLS ClientHello（JA3/JA4）或移动应用私有协议层，纯路由器本地改包无法遮蔽加密载荷内部特征；此时推荐直接启用固件内置的 **「网络 → WiFi 加密隧道」**（WireGuard 按 SSID 透明分流，详见 [wifi-wgtunnel.md](wifi-wgtunnel.md)），让手机 Wi-Fi 全走国内加密隧道而有线电脑继续直连校园网。
 
 ## 验证
 

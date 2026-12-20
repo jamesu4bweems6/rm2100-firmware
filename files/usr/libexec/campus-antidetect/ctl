@@ -280,7 +280,7 @@ HDR
 
 chain campus_tcpts_strip {
 	type filter hook postrouting priority mangle + 8; policy accept;
-	oifname != "lo" oifname != "br-lan" tcp flags & (syn | ack) == syn reset tcp option timestamp counter comment "campus-fix: strip TCP timestamp on SYN (defeat clock-skew)"
+	oifname != "lo" oifname != "br-lan" oifname != "wgtunnel" tcp flags & (syn | ack) == syn reset tcp option timestamp counter comment "campus-fix: strip TCP timestamp on SYN (defeat clock-skew)"
 }
 EOF
 	fi
@@ -291,8 +291,8 @@ EOF
 
 chain campus_ttl_postrouting {
 	type filter hook postrouting priority mangle + 10; policy accept;
-	oifname != "lo" oifname != "br-lan" ip ttl set $TTL_MODE counter comment "campus-fix: normalize IPv4 TTL"
-	oifname != "lo" oifname != "br-lan" ip6 hoplimit set $TTL_MODE counter comment "campus-fix: normalize IPv6 hoplimit"
+	oifname != "lo" oifname != "br-lan" oifname != "wgtunnel" ip ttl set $TTL_MODE counter comment "campus-fix: normalize IPv4 TTL"
+	oifname != "lo" oifname != "br-lan" oifname != "wgtunnel" ip6 hoplimit set $TTL_MODE counter comment "campus-fix: normalize IPv6 hoplimit"
 }
 EOF
 			;;
@@ -304,7 +304,7 @@ EOF
 
 chain campus_ipid_postrouting {
 	type filter hook postrouting priority mangle + 12; policy accept;
-	oifname != "lo" oifname != "br-lan" ip frag-off & 0x3fff == 0 ip id set numgen inc mod 65536 counter comment "campus-fix: fragment-safe global incrementing IP-ID"
+	oifname != "lo" oifname != "br-lan" oifname != "wgtunnel" ip frag-off & 0x3fff == 0 ip id set numgen inc mod 65536 counter comment "campus-fix: fragment-safe global incrementing IP-ID"
 }
 EOF
 			;;
@@ -313,7 +313,7 @@ EOF
 
 chain campus_ipid_postrouting {
 	type filter hook postrouting priority mangle + 12; policy accept;
-	oifname != "lo" oifname != "br-lan" ip frag-off & 0x7fff == 0x4000 ip id set 0 counter comment "campus-fix: RFC6864 atomic DF=1 zero IP-ID"
+	oifname != "lo" oifname != "br-lan" oifname != "wgtunnel" ip frag-off & 0x7fff == 0x4000 ip id set 0 counter comment "campus-fix: RFC6864 atomic DF=1 zero IP-ID"
 }
 EOF
 			;;
@@ -324,8 +324,8 @@ EOF
 
 chain campus_dscp_postrouting {
 	type filter hook postrouting priority mangle + 14; policy accept;
-	oifname != "lo" oifname != "br-lan" ip dscp != 0x00 ip dscp set 0x00 counter comment "campus-fix: normalize IPv4 DSCP to CS0"
-	oifname != "lo" oifname != "br-lan" ip6 dscp != 0x00 ip6 dscp set 0x00 counter comment "campus-fix: normalize IPv6 DSCP to CS0"
+	oifname != "lo" oifname != "br-lan" oifname != "wgtunnel" ip dscp != 0x00 ip dscp set 0x00 counter comment "campus-fix: normalize IPv4 DSCP to CS0"
+	oifname != "lo" oifname != "br-lan" oifname != "wgtunnel" ip6 dscp != 0x00 ip6 dscp set 0x00 counter comment "campus-fix: normalize IPv6 DSCP to CS0"
 }
 EOF
 	fi
@@ -357,7 +357,7 @@ EOF
 
 chain campus_synrate {
 	type filter hook forward priority filter - 8; policy accept;
-	iifname "br-lan" oifname != "lo" oifname != "br-lan" tcp flags & (syn | ack) == syn limit rate over $SYNRATE_LIMIT/second burst $SYNRATE_BURST packets counter drop comment "campus-fix: aggregate LAN SYN rate cap"
+	iifname "br-lan" oifname != "lo" oifname != "br-lan" oifname != "wgtunnel" tcp flags & (syn | ack) == syn limit rate over $SYNRATE_LIMIT/second burst $SYNRATE_BURST packets counter drop comment "campus-fix: aggregate LAN SYN rate cap"
 }
 EOF
 	fi
@@ -372,7 +372,7 @@ set campus_flowtab4 {
 
 chain campus_flowcap {
 	type filter hook forward priority filter - 7; policy accept;
-	iifname "br-lan" oifname != "lo" oifname != "br-lan" update @campus_flowtab4 { ip saddr ct count over $FLOWCAP_LIMIT } counter drop comment "campus-fix: per-host concurrent flow cap"
+	iifname "br-lan" oifname != "lo" oifname != "br-lan" oifname != "wgtunnel" update @campus_flowtab4 { ip saddr ct count over $FLOWCAP_LIMIT } counter drop comment "campus-fix: per-host concurrent flow cap"
 }
 EOF
 	fi
@@ -382,8 +382,8 @@ EOF
 
 chain campus_leak_block {
 	type filter hook forward priority filter - 6; policy accept;
-	oifname != "lo" oifname != "br-lan" tcp dport 853 counter drop comment "campus-fix: block DoT TCP/853"
-	oifname != "lo" oifname != "br-lan" udp dport 853 counter drop comment "campus-fix: block DoT UDP/853"
+	oifname != "lo" oifname != "br-lan" oifname != "wgtunnel" tcp dport 853 counter drop comment "campus-fix: block DoT TCP/853"
+	oifname != "lo" oifname != "br-lan" oifname != "wgtunnel" udp dport 853 counter drop comment "campus-fix: block DoT UDP/853"
 	oifname != "lo" oifname != "br-lan" tcp dport { 137, 139, 445 } counter drop comment "campus-fix: block NetBIOS/SMB egress"
 	oifname != "lo" oifname != "br-lan" udp dport { 137, 138, 139 } counter drop comment "campus-fix: block NetBIOS UDP egress"
 	oifname != "lo" oifname != "br-lan" udp dport { 1900, 3702, 5353, 5355 } counter drop comment "campus-fix: block SSDP/WS-Disc/mDNS/LLMNR egress"
@@ -400,7 +400,7 @@ EOF
 
 chain campus_quic_block {
 	type filter hook forward priority filter - 5; policy accept;
-	iifname "br-lan" oifname != "lo" oifname != "br-lan" udp dport 443 counter reject comment "campus-fix: reject QUIC/HTTP3 for fast TCP fallback"
+	iifname "br-lan" oifname != "lo" oifname != "br-lan" oifname != "wgtunnel" udp dport 443 counter reject comment "campus-fix: reject QUIC/HTTP3 for fast TCP fallback"
 }
 EOF
 	fi
@@ -430,7 +430,7 @@ set campus_doh_ips4 {
 
 chain campus_doh_block {
 	type filter hook forward priority filter - 4; policy accept;
-	iifname "br-lan" oifname != "lo" oifname != "br-lan" ip daddr @campus_doh_ips4 tcp dport 443 counter reject comment "campus-fix: reject LAN client direct DoH"
+	iifname "br-lan" oifname != "lo" oifname != "br-lan" oifname != "wgtunnel" ip daddr @campus_doh_ips4 tcp dport 443 counter reject comment "campus-fix: reject LAN client direct DoH"
 }
 EOF
 	fi
@@ -440,7 +440,7 @@ EOF
 
 chain campus_stun_block {
 	type filter hook forward priority filter - 3; policy accept;
-	iifname "br-lan" oifname != "lo" oifname != "br-lan" udp dport { 3478, 5349, 19302 } counter drop comment "campus-fix: block STUN/WebRTC UDP probes"
+	iifname "br-lan" oifname != "lo" oifname != "br-lan" oifname != "wgtunnel" udp dport { 3478, 5349, 19302 } counter drop comment "campus-fix: block STUN/WebRTC UDP probes"
 }
 EOF
 	fi
@@ -451,8 +451,8 @@ EOF
 
 chain campus_dns_redirect {
 	type nat hook prerouting priority dstnat + 5; policy accept;
-	iifname "br-lan" udp dport 53 counter redirect to :53 comment "campus-fix: force LAN DNS UDP to router"
-	iifname "br-lan" tcp dport 53 counter redirect to :53 comment "campus-fix: force LAN DNS TCP to router"
+	iifname "br-lan" meta mark & 0x10000000 == 0 udp dport 53 counter redirect to :53 comment "campus-fix: force LAN DNS UDP to router"
+	iifname "br-lan" meta mark & 0x10000000 == 0 tcp dport 53 counter redirect to :53 comment "campus-fix: force LAN DNS TCP to router"
 }
 EOF
 	fi
@@ -498,7 +498,7 @@ set campus_uaproxy_bypass4 {
 
 chain campus_uaproxy_redirect {
 	type nat hook prerouting priority dstnat + 7; policy accept;
-	iifname "br-lan" meta mark & 0x40000000 == 0 ip daddr != @campus_uaproxy_bypass4 tcp dport { $ports_csv } ct mark set ct mark | 0x20000000 counter redirect to :$UA_LISTEN_PORT comment "campus-fix: redirect cleartext HTTP to campus-uaproxy"
+	iifname "br-lan" meta mark & 0x50000000 == 0 ip daddr != @campus_uaproxy_bypass4 tcp dport { $ports_csv } ct mark set ct mark | 0x20000000 counter redirect to :$UA_LISTEN_PORT comment "campus-fix: redirect cleartext HTTP to campus-uaproxy"
 }
 EOF
 	fi

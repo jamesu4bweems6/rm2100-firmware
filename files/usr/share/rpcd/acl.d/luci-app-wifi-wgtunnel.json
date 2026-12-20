@@ -1,0 +1,19 @@
+{
+	"luci-app-wifi-wgtunnel": {
+		"description": "Route selected Wi-Fi SSIDs through a WireGuard encrypted tunnel with DNS leak protection and kill-switch",
+		"read": {
+			"file": {
+				"/usr/libexec/wifi-wgtunnel/ctl status": [ "exec" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/libexec/wifi-wgtunnel/ctl genkey": [ "exec" ],
+				"/usr/libexec/wifi-wgtunnel/ctl apply": [ "exec" ],
+				"/usr/libexec/wifi-wgtunnel/ctl test": [ "exec" ],
+				"/usr/libexec/wifi-wgtunnel/ctl set *": [ "exec" ],
+				"/usr/libexec/wifi-wgtunnel/ctl configure *": [ "exec" ]
+			}
+		}
+	}
+}

@@ -68,6 +68,10 @@ start() {
 			cp /etc/wifi-lanonly.nft /etc/nftables.d.disabled/wifi-lanonly.nft 2>/dev/null
 			echo '# campus-fw4guard: firewall dry-run failed, wifi-lanonly bridge rules disabled' > /etc/wifi-lanonly.nft
 		fi
+		if [ -f /etc/wifi-wgtunnel.nft ]; then
+			cp /etc/wifi-wgtunnel.nft /etc/nftables.d.disabled/wifi-wgtunnel.nft 2>/dev/null
+			echo '# campus-fw4guard: firewall dry-run failed, wifi-wgtunnel bridge rules disabled' > /etc/wifi-wgtunnel.nft
+		fi
 		logger -t campus-fw4guard "drop-ins moved to /etc/nftables.d.disabled - router runs stock firewall; check logread for the failing rule"
 	fi
 }

@@ -370,9 +370,9 @@ class AntidetectCtlTests(unittest.TestCase):
         text = res.stdout.decode('utf-8')
         self.assertEqual(text, DEFAULT_NFT.read_text(encoding='utf-8'),
                          '仓库预渲染的 10-campus-antidetect.nft 必须与默认配置输出完全一致')
-        # WAN-only scoping: never touch lo or br-lan
-        self.assertIn('oifname != "lo" oifname != "br-lan" ip ttl set 128', text)
-        self.assertIn('oifname != "lo" oifname != "br-lan" ip frag-off & 0x3fff == 0 ip id set numgen inc mod 65536', text)
+        # WAN-only scoping: never touch lo, br-lan or inner wgtunnel packets
+        self.assertIn('oifname != "lo" oifname != "br-lan" oifname != "wgtunnel" ip ttl set 128', text)
+        self.assertIn('oifname != "lo" oifname != "br-lan" oifname != "wgtunnel" ip frag-off & 0x3fff == 0 ip id set numgen inc mod 65536', text)
         self.assertNotIn('campus_tcpts_strip', text, '默认平衡档不应启用会填入 10+ 连续 NOP 的 SYN 时间戳剥离')
         self.assertIn('iifname "br-lan" oifname != "lo" oifname != "br-lan" meta nfproto ipv6 counter drop', text)
         self.assertIn('udp dport 443 counter reject', text)
@@ -442,7 +442,7 @@ class AntidetectCtlTests(unittest.TestCase):
         self.assertIn('3.3.3.3', text)
         self.assertIn('10.0.0.0/8', text)
         self.assertIn('192.168.0.0/16', text)
-        self.assertIn('meta mark & 0x40000000 == 0 ip daddr != @campus_uaproxy_bypass4 tcp dport { 80, 8080 } ct mark set ct mark | 0x20000000 counter redirect to :10880', text)
+        self.assertIn('meta mark & 0x50000000 == 0 ip daddr != @campus_uaproxy_bypass4 tcp dport { 80, 8080 } ct mark set ct mark | 0x20000000 counter redirect to :10880', text)
 
     def test_apply_disables_offload_and_starts_services_and_upstream_doh(self):
         self.r.set_uci('campus-antidetect.main.doh_block', '1')

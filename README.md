@@ -3,13 +3,15 @@
 红米 RM AC2100（MediaTek MT7621A，128MB RAM / 16MB flash）专用 OpenWrt 固件，
 内置**校园网多设备检测规避**套件，通过 GitHub Actions 云端构建，本机无需 Linux 环境。
 
-**当前固件版本：v2.17.6**（刷入后 `cat /etc/campus-fix-version` 查询；LuCI 页脚也显示 `campus-fix vX.Y.Z`）
+**当前固件版本：v2.18.0**（刷入后 `cat /etc/campus-fix-version` 查询；LuCI 页脚也显示 `campus-fix vX.Y.Z`）
 
 **防检测与诊断中心**：LuCI「网络 → 防检测与诊断」统一开关各层多设备反检测规则（TTL/IP-ID/TCP Timestamp 剥离/IPv6 显式阻断/DoH 拦截/上游加密 DNS/明文 HTTP User-Agent 透明改写/流卸载检查），支持一键切换兼容/平衡/严格档位、查看实时规则命中与原始多系统 UA 统计，便于在未知检测机制下逐层排查。详见 [防检测中心说明](docs/campus-antidetect.md)。
 
 **内网文件互传「邻传」**：连在这台路由器上的手机、电脑用浏览器打开 `http://路由器LAN地址:8080/`（默认 [192.168.1.1:8080](http://192.168.1.1:8080/)）就能互相看到，直接发文件和文字，不用装应用、不用登录后台、不经过外网。详见下方「内网文件互传」一节和 [使用、安装与验证说明](docs/lan-transfer.md)。
 
 **WiFi 仅内网**：LuCI「网络 → WiFi 仅内网」一键让某个 WiFi 只能访问内网、不能上外网，网线设备不受影响。详见 [说明](docs/wifi-lanonly.md)。
+
+**WiFi 加密隧道（WireGuard）**：LuCI「网络 → WiFi 加密隧道」按 SSID 一键将手机/平板 Wi-Fi 全部外网流量与 DNS 透明封装进 WireGuard 加密隧道（例如国内轻量云或家里宽带），自带断隧防泄漏 Kill-Switch、密钥生成与 `wg0.conf` 导入；有线网口电脑继续直连校园网不占服务器流量，内网互访与邻传不受影响。详见 [WiFi 加密隧道说明](docs/wifi-wgtunnel.md)。
 
 **远程开机**：路由器没有公网 IP 也能用手机（巴法云 App / 小程序 / 小爱同学）远程唤醒网线连接的电脑。详见下方「远程开机」一节和 [设置说明](docs/remote-wol.md)。
 
@@ -38,14 +40,14 @@
 | DNS 并发查询 | dnsmasq 并发查询上限 500，负缓存 10 秒 | `98-campus-dhcp-fingerprint` |
 | 栈配置 | 路由器自身 `tcp_timestamps=0`（对齐 Windows，无 NOP 填充）、`window_scaling=1`、`rp_filter=2` | `97-campus-wan-hygiene` |
 | IP-MAC 绑定 / 客户端数 | NAT 天然只暴露路由器单 MAC + 单认证会话 | 无需配置 |
-| HTTPS UA / TLS 指纹 | 路由器层已覆盖明文 HTTP UA；HTTPS 内部 UA 与 TLS ClientHello（JA3/JA4）无法仅靠本地改包隐藏，配置已预留外部隧道扩展位 | 见 `docs/anti-detection-reference.md` |
+| HTTPS UA / TLS 指纹 | 路由器层已覆盖明文 HTTP UA；对手机等移动设备，可直接用内置「WiFi 加密隧道（WireGuard）」按 SSID 透明封装全部外网与 DNS，从物理上隐藏设备指纹，有线电脑仍直连校园网 | LuCI「WiFi 加密隧道」 / `docs/wifi-wgtunnel.md` |
 | Portal 认证 | 从 3.3.3.3 检测会话，支持自动登录、手动下线及按星期和时间段重连 | LuCI「校园网认证」页面 |
 
 ### 防检测参考与后续改进
 
 新增参考：[dc17c1a/campus-device-bypass](https://github.com/dc17c1a/campus-device-bypass)。该项目以 `wxdet-gate` 首包判流，配合下游代理、加密隧道和 UA3F，补充私有协议与应用层特征的处理思路。
 
-当前固件尚未集成 gate、UA3F 或隧道出口。历史方案评估见 [v2.12.0 参考对照](docs/anti-detection-reference.md)，本版功能以 [诊断中心说明](docs/campus-antidetect.md) 为准。
+当前固件已内置按 SSID 分流的 WireGuard 加密隧道（见 [WiFi 加密隧道说明](docs/wifi-wgtunnel.md)），尚未集成 `wxdet-gate` 或 UA3F。历史方案评估见 [v2.12.0 参考对照](docs/anti-detection-reference.md)，防检测诊断功能以 [诊断中心说明](docs/campus-antidetect.md) 为准。
 
 ### 可选开关（默认关，按需开）
 
@@ -123,6 +125,17 @@
 
 详见 [WiFi 仅内网说明](docs/wifi-lanonly.md)。
 
+### WiFi 加密隧道（LuCI「网络 → WiFi 加密隧道」）
+
+当单台有线电脑可稳定在线、但手机连 Wi-Fi 容易触发校园网「代理行为」封禁时，可将手机所连 Wi-Fi SSID 的全部外网流量与 DNS 透明走 WireGuard 加密隧道（对接国内轻量云 VPS 或家里公网宽带）：
+
+- **按 SSID 透明分流**：手机无需装任何代理软件，网桥层打 `0x10000000` 标记走独立策略路由表 `210` 进入 `wgtunnel`；有线电脑和未选中的 Wi-Fi 继续直连校园网，不消耗服务器流量
+- **零泄漏 DNS + Kill-Switch**：选中 Wi-Fi 的 53 端口 DNS 在 `dstnat + 2` 直接 DNAT 到隧道内 DNS（默认 `223.5.5.5`），不经过校园网 DNS；断隧防泄漏默认开启，隧道未通时阻止回退裸连校园网，同时保留 `192.168.1.1`、邻传与局域网互访
+- **开箱即用**：内置 `kmod-wireguard`、`wireguard-tools`、`ip-tiny`，支持一键生成密钥对、粘贴导入 `wg0.conf`、在线探测隧道 RTT 与自动填入本机公钥的国内 VPS 3 分钟部署模板
+- 命令行：`/usr/libexec/wifi-wgtunnel/ctl status`、`ctl genkey`、`ctl configure ...`、`ctl set <SSID> 1|0`、`ctl test`
+
+详见 [WiFi 加密隧道说明](docs/wifi-wgtunnel.md)。
+
 ### 刻意不做的（及理由）
 
 - **客户端 DoH 拦截范围**由内置域名和 IPv4 地址名单决定，未列出的服务仍可能可用。共享地址也可能影响正常 HTTPS 访问。QUIC 开关单独管理 UDP/443。
@@ -133,7 +146,7 @@
 ## 使用方法
 
 1. **构建**：本仓库已配好 Actions。进 **Actions → Build RM AC2100 OpenWrt
-   firmware → Run workflow**，默认参数（24.10.2 + LuCI + Argon 主题 + 简体中文 + v2.17.6）直接 Run，
+   firmware → Run workflow**，默认参数（24.10.2 + LuCI + Argon 主题 + 简体中文 + v2.18.0）直接 Run，
    约 3-5 分钟出包。可调输入：
    - `openwrt_version`：OpenWrt 底包版本
    - `include_luci`：是否带 LuCI（false = 纯 CLI，省内存）
@@ -165,8 +178,9 @@
 ## 首次进系统检查清单
 
 ```
-cat /etc/campus-fix-version        # 默认应显示 2.17.6
+cat /etc/campus-fix-version        # 默认应显示 2.18.0
 /usr/libexec/campus-antidetect/ctl status          # 当前配置、运行状态和告警
+/usr/libexec/wifi-wgtunnel/ctl status              # WiFi 加密隧道运行状态与计数
 nft list chain inet fw4 campus_ttl_postrouting     # counter 在涨 = TTL 归一生效
 nft list chain inet fw4 campus_quic_block          # reject 计数记录 UDP/443 请求
 nft list chain inet fw4 campus_leak_block          # 发现协议封锁生效
@@ -235,7 +249,14 @@ files/
 ├── usr/libexec/wifi-lanonly/ctl     # WiFi 仅内网：按 SSID 开关、生成网桥标记规则、JSON 状态
 ├── etc/nftables.d/40-wifi-lanonly.nft  # WiFi 仅内网：转发链拒绝带标记的外网流量
 ├── etc/hotplug.d/net/60-wifi-lanonly   # WiFi 网口重建后重新生成规则
+├── etc/config/wifi-wgtunnel         # WiFi 加密隧道：WireGuard 密钥、端点与策略路由配置（0600）
+├── usr/libexec/wifi-wgtunnel/ctl    # WiFi 加密隧道：密钥生成、netifd/fw4/nftables 联动与探测
+├── etc/nftables.d/45-wifi-wgtunnel.nft  # WiFi 加密隧道：DNS DNAT 与 Kill-Switch 防泄漏链
+├── etc/hotplug.d/net/65-wifi-wgtunnel   # WiFi 网口就绪后同步网桥标记
+├── etc/hotplug.d/iface/65-wifi-wgtunnel # WAN 恢复后刷新域名型 WireGuard 端点
+├── www/luci-static/resources/view/wifi-wgtunnel-v1.js  # LuCI WiFi 加密隧道管理页
 └── etc/uci-defaults/
+    ├── 86-wifi-wgtunnel             # WiFi 加密隧道首刷：0600 权限、fw4 include、升级保留
     ├── 87-campus-antidetect         # 初始化规则和服务
     ├── 88-wifi-lanonly              # WiFi 仅内网首刷：fw4 include、升级保留
     ├── 89-campus-fw4guard           # fw4 规则集自检：加载失败自动隔离 drop-in（保 LAN 永不死）
@@ -314,6 +335,7 @@ files/
 | v2.17.4 | 修复校园网「代理行为、禁用认证」应答含非标准返回码或非 JSON 正文时被误判为 `bad_reply` 导致封禁期继续重试的问题（入口页直出封禁提示亦进入静默冷却）；在线门户复核改为 45～75 分钟随机有效期以降低稳态探测频次；诊断页升级至 `campus-antidetect-v3.js` 补齐全部认证状态中文提示并修正异常状态配色（不再将 `bad_reply` 标绿）；默认 NTP 列表移除 `time.apple.com` 改用 `ntp1.tencent.com`。 |
 | v2.17.5 | 校园网认证按服务器提示完整等待，支持复合时长、超过 24 小时的限制和 HTTP 403 中的转义消息。维护提示和页面倒计时不再误触发冷却。临时服务故障会自动重试，明确的账号密码错误仍暂停。诊断页按路由器时间显示冷却是否到期。 |
 | v2.17.6 | 默认档（`balanced`）与初始规则关闭客户端 DoH 拦截（`doh_block=0`，仅严格档或手动开启），避免终端使用代理/VPN 时因 DoH 被拒引发重试与校园 DNS 风暴；修复 `fw4 reload` 后已移除的 `campus_*` 空链/空集合残留在内核表导致「重定向仍在，代理未监听」红字误报的 Bug；诊断页升级至 `campus-antidetect-v4.js`。 |
+| v2.18.0 | 新增「WiFi 加密隧道（WireGuard）」模块：LuCI「网络 → WiFi 加密隧道」（`wifi-wgtunnel-v1.js`）按 SSID 一键将选中 Wi-Fi 的全部外网流量与 DNS 透明封装进 WireGuard 隧道（支持国内 VPS / 家里宽带，有线电脑继续直连校园网且局域网互访与邻传不受影响）。核心包含：网桥层 `0x10000000` 标记与 `netifd` 独立策略路由表 `210`、`dstnat + 2` 强制隧道 DNS DNAT、`filter - 19` 断隧防泄漏 Kill-Switch（含 IPv6 阻断）、一键生成密钥对、粘贴导入 `wg0.conf`、在线连通性测试与自动填入本机公钥的服务端部署模板；同步更新 `campus-antidetect` 规则跳过 `wgtunnel` 内层包与隧道标记，避免双重递增 IP-ID 或劫持隧道 DNS；`fw4guard` 开机守卫覆盖 `/etc/wifi-wgtunnel.nft`；镜像新增 `kmod-wireguard`、`wireguard-tools`、`ip-tiny`。离线控制引擎、前端解析与 CI 真实 `nft -c` 合并规则校验已覆盖，尚待 RM2100 真机与实际 VPS 联调确认。 |
 
 ## 源码回归验证
 
@@ -323,4 +345,4 @@ files/
 
 邻传：`python3 tests/test_lan_transfer.py` 跑后端、二维码、启动脚本、STUN 与文件卫生测试；`python3 tests/test_lan_transfer_daemon.py` 覆盖常驻 HTTP 的真实 TCP、背压及内存配额；浏览器端到端测试见 [docs/lan-transfer.md](docs/lan-transfer.md#验证)。CI 在原生 ucode、常驻 HTTP 和 CGI 回退入口上运行同一组浏览器测试。2026-10-12 已在 RM2100 真机验证常驻中转，三轮 32 MiB 对比的速度中位数从 4.17 MB/s 提升至 6.96 MB/s（约 67%）；尚未实测多台物理 Wi-Fi 设备组合。
 
-远程开机：`python3 tests/test_remote_wol.py` 用 ash/dash 实跑 init 与唤醒脚本；CI 另用原生 ucode 对着本机假巴法云服务器跑真实 TCP，覆盖订阅、指令过滤、心跳、重连与超时。`node tests/test_remote_wol_web.cjs` 在真实 Chromium 中测试手机网页与 LuCI 开机卡片；WiFi 仅内网见 `python3 tests/test_wifi_lanonly.py` 与 [docs/wifi-lanonly.md](docs/wifi-lanonly.md#验证)；iOS App 单元测试在 Actions 的模拟器上运行。尚未在真机、真实巴法云服务和 iPhone 上验证，见 [docs/remote-wol.md](docs/remote-wol.md#验证)。
+远程开机：`python3 tests/test_remote_wol.py` 用 ash/dash 实跑 init 与唤醒脚本；CI 另用原生 ucode 对着本机假巴法云服务器跑真实 TCP，覆盖订阅、指令过滤、心跳、重连与超时。`node tests/test_remote_wol_web.cjs` 在真实 Chromium 中测试手机网页与 LuCI 开机卡片；WiFi 仅内网见 `python3 tests/test_wifi_lanonly.py` 与 [docs/wifi-lanonly.md](docs/wifi-lanonly.md#验证)；WiFi 加密隧道见 `python3 tests/test_wifi_wgtunnel.py`、`node tests/test_wifi_wgtunnel_web.cjs` 与 [docs/wifi-wgtunnel.md](docs/wifi-wgtunnel.md#验证)；iOS App 单元测试在 Actions 的模拟器上运行。尚未在真机、真实巴法云服务和 iPhone 上验证，见 [docs/remote-wol.md](docs/remote-wol.md#验证)。

@@ -1,0 +1,13 @@
+#!/bin/sh
+# WAN 口重新上线或更新时，若隧道启用且服务端为域名且尚未建立握手，刷新 WireGuard 以重解析域名。
+case "$ACTION" in
+	ifup|ifupdate) ;;
+	*) exit 0 ;;
+esac
+case "$INTERFACE" in
+	wan|wan6) ;;
+	*) exit 0 ;;
+esac
+
+[ -x /usr/libexec/wifi-wgtunnel/ctl ] && /usr/libexec/wifi-wgtunnel/ctl refresh-endpoint >/dev/null 2>&1
+exit 0

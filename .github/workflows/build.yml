@@ -14,7 +14,7 @@ on:
       fw_version:
         description: "Firmware version stamp (written to /etc/campus-fix-version and artifact name)"
         required: false
-        default: "2.17.6"
+        default: "2.18.0"
 
 env:
   PROFILE: xiaomi_redmi-router-ac2100
@@ -89,7 +89,10 @@ jobs:
           python3 tests/test_lan_transfer_daemon.py
           python3 tests/test_remote_wol.py
           python3 tests/test_wifi_lanonly.py
+          python3 tests/test_wifi_wgtunnel.py
+          node tests/test_wifi_wgtunnel_web.cjs
           python3 tests/test_campus_antidetect.py
+          node tests/test_campus_antidetect_web.cjs
 
       - name: Test LAN transfer on real uhttpd, native ucode and STUN in real browsers
         run: |
@@ -201,6 +204,12 @@ jobs:
           chmod 0600 ib/files/etc/config/remote-wol
           chmod 0755 ib/files/usr/libexec/wifi-lanonly/ctl ib/files/etc/hotplug.d/net/60-wifi-lanonly \
             ib/files/etc/uci-defaults/88-wifi-lanonly
+          # WiFi 加密隧道：WireGuard 私钥存此配置，镜像内仅 root 可读
+          chmod 0600 ib/files/etc/config/wifi-wgtunnel
+          chmod 0755 ib/files/usr/libexec/wifi-wgtunnel/ctl \
+            ib/files/etc/hotplug.d/net/65-wifi-wgtunnel \
+            ib/files/etc/hotplug.d/iface/65-wifi-wgtunnel \
+            ib/files/etc/uci-defaults/86-wifi-wgtunnel
           # 交叉编译透明明文 HTTP UA 改写守护进程（MT7621 为 MIPS little-endian softfloat，零外部依赖）
           mkdir -p ib/files/usr/sbin
           (cd cmd/campus-uaproxy && CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat \
@@ -212,7 +221,7 @@ jobs:
             ib/files/etc/hotplug.d/iface/60-campus-antidetect \
             ib/files/etc/uci-defaults/87-campus-antidetect
           # stamp the firmware version into the overlay
-          FWV="${{ github.event.inputs.fw_version || '2.17.6' }}"
+          FWV="${{ github.event.inputs.fw_version || '2.18.0' }}"
           echo "$FWV" > ib/files/etc/campus-fix-version
           sed -i "s|^echo \".*\" > /etc/campus-fix-version|echo \"$FWV\" > /etc/campus-fix-version|"             ib/files/etc/uci-defaults/99-campus-fix-banner
           echo "firmware version: $FWV"
@@ -263,6 +272,24 @@ jobs:
             echo "SYNTAX ERROR in rendered strict campus-antidetect rules" >&2
             rc=1
           fi
+          # WiFi 加密隧道：同时校验网桥打标规则以及与防检测/仅内网合并后的完整 inet 规则集
+          python3 tests/test_wifi_wgtunnel.py --render-bridge /tmp/wifi-wgtunnel-bridge.nft --render-inet /tmp/wifi-wgtunnel-inet.nft
+          cat /tmp/wifi-wgtunnel-bridge.nft
+          if ! sudo unshare --net nft -c -f /tmp/wifi-wgtunnel-bridge.nft; then
+            echo "SYNTAX ERROR in generated wifi-wgtunnel bridge rules" >&2
+            rc=1
+          fi
+          {
+            echo "table inet fw4check {"
+            cat /tmp/antidetect-strict.nft
+            cat ib/files/etc/nftables.d/40-wifi-lanonly.nft
+            cat /tmp/wifi-wgtunnel-inet.nft
+            echo "}"
+          } > /tmp/check-wgtunnel-combined.nft
+          if ! sudo unshare --net nft -c -f /tmp/check-wgtunnel-combined.nft; then
+            echo "SYNTAX ERROR in combined antidetect + wifi-lanonly + wifi-wgtunnel inet rules" >&2
+            rc=1
+          fi
           # 两个独立网络命名空间模拟已接通的代理和同端口 LAN 连接。
           sudo unshare --net python3 tests/test_proxy_isolation.py /tmp/antidetect-strict.nft
           exit $rc
@@ -287,6 +314,8 @@ jobs:
           PKGS="$PKGS etherwake"
           # WiFi 仅内网：网桥层给指定 WiFi 网口的流量打标记，需要 nftables 的 bridge 族（约 7KB）
           PKGS="$PKGS kmod-nft-bridge"
+          # WiFi 加密隧道：WireGuard 内核模块、配置工具与完整 ip 策略路由工具
+          PKGS="$PKGS kmod-wireguard wireguard-tools ip-tiny"
           # 上游加密 DNS（DoH）：复用已装 libcurl4/libnghttp2/ca-bundle，增量约 60KB
           PKGS="$PKGS https-dns-proxy"
           make image \
@@ -301,7 +330,7 @@ jobs:
         run: |
           # campus-fix vX.Y.Z 前缀：下载下来一眼可辨版本（breed 刷机界面
           # 只显示文件名，原名一串 openwrt-24.10.2-ramips-... 容易刷错包）
-          FWV="${{ github.event.inputs.fw_version || '2.17.6' }}"
+          FWV="${{ github.event.inputs.fw_version || '2.18.0' }}"
           cd ib/bin/targets/*/*/
           for f in openwrt-*-xiaomi_redmi-router-ac2100-*.bin \
                    openwrt-*-xiaomi_redmi-router-ac2100.manifest; do
@@ -389,6 +418,25 @@ jobs:
           unsquashfs -cat "$root" usr/sbin/campus-uaproxy > "$work/uaproxy"
           file "$work/uaproxy" | grep -q "ELF 32-bit LSB.*MIPS" || { echo "campus-uaproxy 不是 MIPS little-endian ELF" >&2; exit 1; }
           echo "校园网防检测中心文件、权限、https-dns-proxy 与 campus-uaproxy 已在镜像内核对"
+          for pkg in kmod-wireguard wireguard-tools ip-tiny; do
+            grep -q "^$pkg - " ./*.manifest || { echo "manifest 缺少 $pkg" >&2; exit 1; }
+          done
+          for f in etc/config/wifi-wgtunnel etc/wifi-wgtunnel.list etc/wifi-wgtunnel.nft \
+                   etc/nftables.d/45-wifi-wgtunnel.nft etc/hotplug.d/net/65-wifi-wgtunnel \
+                   etc/hotplug.d/iface/65-wifi-wgtunnel etc/uci-defaults/86-wifi-wgtunnel \
+                   usr/libexec/wifi-wgtunnel/ctl \
+                   usr/share/luci/menu.d/luci-app-wifi-wgtunnel.json \
+                   usr/share/rpcd/acl.d/luci-app-wifi-wgtunnel.json \
+                   www/luci-static/resources/view/wifi-wgtunnel-v1.js; do
+            unsquashfs -cat "$root" "$f" > "$work/check" || { echo "镜像缺少 $f" >&2; exit 1; }
+            cmp "$work/check" "$GITHUB_WORKSPACE/files/$f" || { echo "镜像内容与仓库不一致：$f" >&2; exit 1; }
+          done
+          unsquashfs -lls "$root" etc/config/wifi-wgtunnel | grep -q '^-rw------- ' || { echo "wifi-wgtunnel 配置权限不是 0600" >&2; exit 1; }
+          unsquashfs -lls "$root" usr/libexec/wifi-wgtunnel/ctl etc/hotplug.d/net/65-wifi-wgtunnel \
+            etc/hotplug.d/iface/65-wifi-wgtunnel etc/uci-defaults/86-wifi-wgtunnel \
+            | awk '$1 ~ /^-/ { print; if ($1 !~ /^-rwx/) bad = 1 } END { exit bad }'
+          unsquashfs -lls "$root" usr/bin/wg | grep -q "usr/bin/wg" || { echo "镜像缺少 usr/bin/wg" >&2; exit 1; }
+          echo "WiFi 加密隧道文件、权限与 WireGuard 依赖包已在镜像内核对"
 
       - name: Package campus portal add-on
         run: python3 tools/package_campus_portal.py
@@ -399,7 +447,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: rm2100-firmware-v${{ github.event.inputs.fw_version || '2.17.6' }}-openwrt-${{ github.event.inputs.openwrt_version || '24.10.2' }}
+          name: rm2100-firmware-v${{ github.event.inputs.fw_version || '2.18.0' }}-openwrt-${{ github.event.inputs.openwrt_version || '24.10.2' }}
           path: |
             ib/bin/targets/*/*/campus-fix-v*-xiaomi_redmi-router-ac2100-squashfs-kernel1.bin
             ib/bin/targets/*/*/campus-fix-v*-xiaomi_redmi-router-ac2100-squashfs-rootfs0.bin

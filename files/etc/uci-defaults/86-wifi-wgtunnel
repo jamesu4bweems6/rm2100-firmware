@@ -1,0 +1,22 @@
+#!/bin/sh
+# WiFi WireGuard 加密隧道首刷初始化：补权限、注册 fw4 网桥规则 include、配置随升级保留。默认关闭。
+chmod 0600 /etc/config/wifi-wgtunnel 2>/dev/null
+chmod 0755 /usr/libexec/wifi-wgtunnel/ctl \
+	/etc/hotplug.d/net/65-wifi-wgtunnel \
+	/etc/hotplug.d/iface/65-wifi-wgtunnel 2>/dev/null
+[ -f /etc/wifi-wgtunnel.list ] || : > /etc/wifi-wgtunnel.list
+[ -f /etc/wifi-wgtunnel.nft ] || printf '# 由 /usr/libexec/wifi-wgtunnel/ctl 生成，请勿手动修改\n' > /etc/wifi-wgtunnel.nft
+if [ "$(uci -q get firewall.wifi_wgtunnel)" != include ]; then
+	uci -q batch <<UCI
+set firewall.wifi_wgtunnel=include
+set firewall.wifi_wgtunnel.type='nftables'
+set firewall.wifi_wgtunnel.path='/etc/wifi-wgtunnel.nft'
+set firewall.wifi_wgtunnel.position='ruleset-append'
+commit firewall
+UCI
+fi
+for f in /etc/config/wifi-wgtunnel /etc/wifi-wgtunnel.list /etc/wifi-wgtunnel.nft; do
+	grep -qxF "$f" /etc/sysupgrade.conf 2>/dev/null || echo "$f" >> /etc/sysupgrade.conf
+done
+rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
+exit 0
