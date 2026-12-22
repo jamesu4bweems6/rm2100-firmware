@@ -1,6 +1,6 @@
 'use strict';
-/* 邻传前端：自动发现同一路由器下的设备，WebRTC 直连传输；直连不通时经路由器分块中转。
- * 没有第三方依赖、没有外部请求：页面、信令和中转都来自路由器本身。 */
+/* 邻传前端：大文件可优先流式中转，小文件优先 WebRTC 直连。
+ * LocalSend v2 设备通过路由器的 LAN 服务互传；浏览器之间直连失败时优先使用流式中转。 */
 (() => {
   const API = 1;
   const MiB = 1048576;
@@ -100,17 +100,33 @@
 
   // CRC-32（与 zlib/ZIP 相同），支持分段累加：crc32(crc32(0, a), b) === crc32(0, a+b)
   const CRC_TABLE = (() => {
-    const table = new Int32Array(256);
+    const table = new Int32Array(8 * 256);
     for (let n = 0; n < 256; n++) {
       let c = n;
       for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
       table[n] = c;
     }
+    // Slicing-by-8：连续八字节并行查表，尾部继续使用单字节 CRC。
+    for (let n = 256; n < table.length; n++) {
+      const prev = table[n - 256];
+      table[n] = (prev >>> 8) ^ table[prev & 255];
+    }
     return table;
   })();
   function crc32(crc, bytes) {
-    let c = ~crc;
-    for (let i = 0, n = bytes.length; i < n; i++) c = CRC_TABLE[(c ^ bytes[i]) & 255] ^ (c >>> 8);
+    const t = CRC_TABLE, n = bytes.length;
+    let c = ~crc, i = 0;
+    if (n >= 8) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, n);
+      for (; i <= n - 8; i += 8) {
+        const a = c ^ view.getUint32(i, true), b = view.getUint32(i + 4, true);
+        c = t[1792 + (a & 255)] ^ t[1536 + ((a >>> 8) & 255)] ^
+            t[1280 + ((a >>> 16) & 255)] ^ t[1024 + (a >>> 24)] ^
+            t[768 + (b & 255)] ^ t[512 + ((b >>> 8) & 255)] ^
+            t[256 + ((b >>> 16) & 255)] ^ t[b >>> 24];
+      }
+    }
+    for (; i < n; i++) c = t[(c ^ bytes[i]) & 255] ^ (c >>> 8);
     return ~c >>> 0;
   }
 
@@ -188,6 +204,8 @@
   const incoming = new Map();
   const tiles = new Map();
   const kept = new Set();            // 已结束但仍持有文件的接收记录
+  const STREAM_MIN = 8 * MiB;
+  let preferStream = storage.get('lt-stream', '1') === '1';
   let autoSave = storage.get('lt-autosave', device.os === 'iOS' || device.os === 'iPadOS' ? '0' : '1') === '1';
 
   // ---------- 与路由器通信 ----------
@@ -277,6 +295,7 @@
       failures = 0;
       setOnline(true);
       server.stun = Number.isInteger(r.stun) ? r.stun : null;
+      pollBridge();
       syncPeers(Array.isArray(r.peers) ? r.peers : []);
       for (const m of Array.isArray(r.msgs) ? r.msgs : []) {
         if (!m || !Number.isInteger(m.n) || m.n <= lastAck) continue;
@@ -307,7 +326,51 @@
     else if (m.k === 'txt') onText(m.f, m.d);
   }
 
+  const endpoint = document.querySelector('meta[name="localsend"]')?.content;
+  const receiveButton = $('ls-receive');
+  let bridgeState = null, bridgeBusy = false;
+  const bridgeHeaders = () => ({ 'X-Page': me.id, 'X-Key': me.key });
+  async function bridge(path, data, signal) {
+    const res = await fetch(endpoint + '/' + path, {
+      method: 'POST', headers: bridgeHeaders(), signal, redirect: 'error',
+      body: data ? JSON.stringify(data) : null
+    });
+    if (!res.ok) throw new ApiError(res.status, ({401: '对方要求 PIN，暂不支持', 403: '对方拒绝或已取消', 409: '设备忙或离线', 502: 'LocalSend 连接失败'})[res.status] || '传输已中断');
+    return res;
+  }
+  async function pollBridge(receive = '') {
+    if (!endpoint || new URL(endpoint).hostname !== location.hostname || !me.id || (bridgeBusy && !receive)) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4000);
+    bridgeBusy = true;
+    try {
+      const state = await (await bridge('poll?receive=' + receive, null, controller.signal)).json();
+      bridgeState = state;
+      $('stream-setting').hidden = false;
+      receiveButton.hidden = false;
+      receiveButton.setAttribute('aria-pressed', String(state.receiving));
+      $('ls-help').hidden = !state.receiving;
+      receiveButton.textContent = state.receiving ? '停止接收 LocalSend' : '接收 LocalSend';
+      for (const [id, offer] of Object.entries(state.offers)) {
+        if (incoming.has('ls:' + id)) continue;
+        const files = Object.values(offer.files).map(f => ({ id: f.id, name: safeFileName(f.fileName), size: f.size }));
+        const t = new Incoming('ls', { bid: id, name: offer.info.alias }, 'stream', files, files.reduce((n, f) => n + f.size, 0));
+        queuePrompt(t);
+      }
+      for (const t of incoming.values()) {
+        if (t.via === 'stream' && t.state === 'ask' && !state.offers[t.bid]) t.fail('对方已取消', false);
+      }
+    } catch (e) {
+      if (receive) toast(e.message, true);
+      else { bridgeState = null; $('stream-setting').hidden = true; receiveButton.hidden = true; $('ls-help').hidden = true; }
+    } finally { clearTimeout(timer); bridgeBusy = false; }
+  }
+  if (receiveButton) receiveButton.onclick = () => pollBridge(bridgeState?.receiving ? 'off' : 'on');
+
   function syncPeers(list) {
+    for (const [id, p] of Object.entries(bridgeState?.peers || {})) {
+      list.push({ id, name: p.alias, native: true, dev: (p.deviceType === 'mobile' ? 'phone' : 'desktop') + '|LocalSend|' + p.ip });
+    }
     const seen = new Set();
     for (const p of list) {
       if (!p || !TOKEN.test(p.id) || p.id === me.id) continue;
@@ -315,6 +378,7 @@
       const peer = peers.get(p.id) || { id: p.id, since: Number(p.since) || 0 };
       peer.name = cleanName(p.name) || '未命名设备';
       peer.dev = parseDev(p.dev);
+      peer.native = !!p.native;
       peer.rtc = p.rtc === 1;
       peer.max = Number.isSafeInteger(p.max) && p.max > 0 ? p.max : 0;
       peer.same = p.same === 1;
@@ -644,7 +708,7 @@
   }
 
   function viaText(via) {
-    return via === 'p2p' ? '直连' : via === 'relay' ? '经路由器中转' : '';
+    return via === 'stream' ? 'LocalSend · 经路由器中转' : via === 'p2p' ? '直连' : via === 'relay' ? '经路由器中转' : '';
   }
 
   async function relayClosed(transfer) {
@@ -659,6 +723,7 @@
   // ---------- 发送 ----------
   class Outgoing {
     constructor(peer, files) {
+      this.native = peer.native;
       this.peerId = peer.id;
       this.peerName = peer.name;
       do { this.bid = randomU32(); } while (outgoing.has(this.bid));
@@ -712,8 +777,21 @@
         if (this.phase === 'connect' && !this.ended) this.status('等待对方页面响应…请让对方把邻传页面切到前台');
       }, 6000);
       try {
+        if (this.native) { clearTimeout(hint); return await this.sendStream(); }
+        if (preferStream && this.files.some(file => file.size >= STREAM_MIN) && bridgeState?.pages[this.peerId]) {
+          clearTimeout(hint);
+          try { return await this.sendStream(); }
+          catch (e) {
+            // 服务繁忙且尚未提交给接收方时才回退，避免拒收后重复弹窗。
+            if (this.ended || this.sid || e.status !== 409) throw e;
+            this.phase = 'connect';
+            this.via = null;
+            this.status('中转繁忙，正在尝试直连…');
+          }
+        }
         const direct = await linkFor(this.peerId).connect().finally(() => clearTimeout(hint));
         this.check();
+        if (!direct && !this.controller && bridgeState?.pages[this.peerId]) return await this.sendStream();
         this.via = direct ? 'p2p' : 'relay';
         if (!direct) {
           this.status('无法直连，改为经路由器中转…');
@@ -742,16 +820,62 @@
         for (let i = 0; i < this.files.length; i++) this.row(i, 'done');
         this.end('done', `已送达 ${this.files.length} 个文件`);
       } catch (e) {
-        this.end('failed', e.message || '发送失败');
+        this.end(e.status === 403 ? 'rejected' : 'failed', e.message || '发送失败');
       }
+    }
+    async sendStream() {
+      this.via = 'stream';
+      this.renderMeta();
+      this.phase = 'offer';
+      this.status('等待对方接收…');
+      this.controller = new AbortController();
+      const files = Object.fromEntries(this.files.map((f, i) => [i, {
+        id: String(i), fileName: f.name, size: f.size, fileType: f.type || 'application/octet-stream'
+      }]));
+      const res = await bridge('prepare-upload?to=' + this.peerId, { files }, this.controller.signal);
+      if (res.status === 204) return this.end('done', '对方无需上传文件');
+      const ticket = await res.json();
+      this.sid = ticket.sessionId;
+      this.check();
+      this.phase = 'send';
+      this.speed.start();
+      let count = 0;
+      for (let i = 0; i < this.files.length; i++) {
+        if (!ticket.files[i]) continue;
+        this.check();
+        this.row(i, 'active');
+        const query = new URLSearchParams({ sessionId: this.sid, fileId: i, token: ticket.files[i] });
+        await new Promise((resolve, reject) => {
+          const xhr = this.upload = new XMLHttpRequest();
+          xhr.open('POST', endpoint + '/upload?' + query);
+          for (const [key, value] of Object.entries(bridgeHeaders())) xhr.setRequestHeader(key, value);
+          let sent = 0;
+          xhr.upload.onprogress = e => { this.progress(e.loaded - sent); sent = e.loaded; };
+          xhr.onload = () => xhr.status === 200 ? resolve() : reject(new Error('上传未完成'));
+          xhr.onerror = xhr.onabort = () => reject(new Error('上传中断'));
+          xhr.send(this.files[i]);
+        });
+        this.row(i, 'done');
+        count++;
+      }
+      this.end('done', '已送达 ' + count + ' / ' + this.files.length + ' 个文件');
     }
     async sendDirect(i) {
       const file = this.files[i], link = linkFor(this.peerId), dc = link.dc;
       if (!link.open) throw new Error('直连已断开，请重试');
       const payload = link.packet - HEADER;
-      let crc = 0;
+      // send() 同步复制数据，整包复用同一块缓冲，尾包只截取有效范围。
+      const packet = new Uint8Array(link.packet);
+      new DataView(packet.buffer).setUint32(0, this.bid);
+      let crc = 0, next;
+      const read = offset => readSlice(file.slice(offset, offset + SLICE), file.name);
       for (let offset = 0; offset < file.size;) {
-        const buf = new Uint8Array(await readSlice(file.slice(offset, offset + SLICE), file.name));
+        const buf = new Uint8Array(await (next || read(offset)));
+        // 只预读下一片，等待网络缓冲空闲时可同时读盘。取消后不再排队。
+        if (offset + buf.length < file.size && !this.ended) {
+          next = read(offset + buf.length);
+          next.catch(() => {});
+        }
         this.check();
         if (dc.readyState !== 'open') throw new Error('直连已断开，请重试');
         if (!buf.length) throw new Error(`读取「${file.name}」失败`);
@@ -760,10 +884,8 @@
           if (dc.bufferedAmount > HIGH_WATER) await drain(dc);
           this.check();
           const part = buf.subarray(p, p + payload);
-          const packet = new Uint8Array(HEADER + part.length);
-          new DataView(packet.buffer).setUint32(0, this.bid);
           packet.set(part, HEADER);
-          dc.send(packet);
+          dc.send(part.length === payload ? packet : packet.subarray(0, HEADER + part.length));
           this.progress(part.length);
         }
         offset += buf.length;
@@ -850,12 +972,17 @@
     }
     cancel() {
       if (this.ended) return;
-      if (this.phase !== 'connect') Promise.resolve().then(() => this.control({ t: 'stop', bid: this.bid })).catch(() => {});
+      if (this.via !== 'stream' && this.phase !== 'connect') Promise.resolve().then(() => this.control({ t: 'stop', bid: this.bid })).catch(() => {});
       this.end('cancelled', '已取消');
     }
     end(state, text) {
       if (this.ended) return;
       this.ended = true;
+      if (this.via === 'stream' && state !== 'done') {
+        this.controller?.abort();
+        this.upload?.abort();
+        if (this.sid) bridge('cancel?sessionId=' + this.sid).catch(() => {});
+      }
       this.endState = state;
       this.endText = text;
       this.waits.accept.reject(new Error(text));
@@ -944,6 +1071,10 @@
       if (via === 'relay') hurry();
     }
     reply(msg) {
+      if (this.via === 'stream') {
+        if (msg.t === 'done') return bridge('received?sessionId=' + this.bid);
+        return bridge((msg.t === 'accept' ? 'accept' : 'cancel') + '?sessionId=' + this.bid);
+      }
       if (this.via === 'p2p') {
         try {
           linkFor(this.peerId).send(msg);
@@ -984,7 +1115,9 @@
       this.speed.start();
       this.buttons();
       this.ui.status.textContent = '正在接收…';
-      this.reply({ t: 'accept', bid: this.bid }).catch(e => this.fail(e.message || '无法回复对方', false));
+      this.reply({ t: 'accept', bid: this.bid }).then(() => {
+        if (this.via === 'stream') return this.receiveStream();
+      }).catch(e => this.fail(e.message || '无法回复对方', false));
       this.watchdog = setInterval(() => {
         if (Date.now() - this.lastData > STALL_TIMEOUT) this.fail('对方停止了发送，未完成的文件已丢弃', true);
       }, 5000);
@@ -1065,6 +1198,33 @@
         this.fail(this.state === 'ask' ? '对方取消了发送' : '对方取消了发送，未完成的文件已丢弃', false, 'cancelled');
       }
     }
+    async receiveStream() {
+      this.controller = new AbortController();
+      try {
+        while (!this.ended) {
+          const res = await bridge('next?sessionId=' + this.bid, null, this.controller.signal);
+          const hex = res.headers.get('X-File');
+          const id = new TextDecoder().decode(Uint8Array.from(hex.match(/../g), x => parseInt(x, 16)));
+          const index = this.files.findIndex(f => f.id === id);
+          if (index < this.cur) throw new Error('文件编号异常');
+          // LocalSend 允许并行上传，按实际到达顺序处理，保留每个文件对应的行。
+          for (const list of [this.files, this.ui.rows]) [list[index], list[this.cur]] = [list[this.cur], list[index]];
+          const reader = res.body.getReader();
+          const checksum = new Uint8Array(4);
+          let used = 0;
+          while (!this.ended) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const n = Math.min(value.length, this.files[this.cur].size - this.fileBytes);
+            if (n) this.onBytes(value.subarray(0, n));
+            checksum.set(value.subarray(n), used);
+            used += value.length - n;
+          }
+          if (used !== 4) throw new Error('缺少文件校验值');
+          if (!this.ended) this.completeFile(new DataView(checksum.buffer).getUint32(0));
+        }
+      } catch (e) { this.fail(e.message || '接收中断', true); }
+    }
     async relayLoop() {
       let n = 0;
       try {
@@ -1127,6 +1287,7 @@
       this.ended = true;
       this.state = state;
       clearTimeout(this.expire);
+      this.controller?.abort();
       clearInterval(this.watchdog);
       this.pending = [];
       this.parts = [];
@@ -1253,6 +1414,7 @@
       h('li', {}, icon('file'), h('span', { class: 'fname', text: f.name }), h('span', { class: 'fsize', text: sizeText(f.size) }))));
     const body = [list];
     if (t.files.length > 5) body.push(h('p', { class: 'muted', text: `等共 ${t.files.length} 个文件` }));
+    if (t.via === 'stream') body.push(h('p', { class: 'note', text: '文件经路由器流式中转，网页与路由器之间为明文 HTTP。' }));
     if (t.via === 'relay') body.push(h('p', { class: 'note', text: '两台设备无法直连，将经路由器中转，速度会慢一些。' }));
     promptOpen = t;
     t.dialog = openDialog({
@@ -1483,6 +1645,7 @@
       tile.kind = peer.dev.kind;
       tile.avatar.replaceChildren(icon(peer.dev.kind));
     }
+    tile.text.hidden = peer.native;
     tile.name.textContent = peer.name;
     tile.meta.textContent = devLabel(peer.dev);
     tile.file.setAttribute('aria-label', `给 ${peer.name} 发文件`);
@@ -1490,7 +1653,8 @@
     const tags = [];
     if (peer.same) tags.push(h('span', { class: 'tag', title: '同一台设备上打开的另一个页面', text: '本机' }));
     const link = links.get(peer.id);
-    if (link && link.open) tags.push(h('span', { class: 'tag direct', text: '直连' }));
+    if (peer.native) tags.push(h('span', { class: 'tag direct', text: 'LocalSend' }));
+    else if (link && link.open) tags.push(h('span', { class: 'tag direct', text: '直连' }));
     else if (link && link.busy) tags.push(h('span', { class: 'tag busy', text: '连接中' }));
     else if (!peer.rtc || !RTC || (link && Date.now() - link.failedAt < 60000)) tags.push(h('span', { class: 'tag relay', text: '经路由器中转' }));
     tile.tags.replaceChildren(...tags);
@@ -1511,7 +1675,7 @@
   let pickTarget = null;
   function pickFiles(peerId) {
     pickTarget = peerId;
-    linkFor(peerId).connect().catch(() => {});   // 选文件的同时预热直连
+    if (!peers.get(peerId)?.native && (!preferStream || !bridgeState?.pages[peerId])) linkFor(peerId).connect().catch(() => {});   // 选文件的同时预热直连
     const input = $('file-input');
     input.value = '';
     input.click();
@@ -1606,6 +1770,11 @@
   $('empty-url').textContent = pageUrl();
   const emptyQr = qrNode('本页地址二维码');
   if (emptyQr) $('empty-qr').append(emptyQr); else $('empty-qr').hidden = true;
+  $('prefer-stream').checked = preferStream;
+  $('prefer-stream').addEventListener('change', e => {
+    preferStream = e.target.checked;
+    storage.set('lt-stream', preferStream ? '1' : '0');
+  });
   $('auto-save').checked = autoSave;
   $('auto-save').addEventListener('change', e => {
     autoSave = e.target.checked;

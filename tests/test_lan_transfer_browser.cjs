@@ -118,6 +118,24 @@ assert got == json.loads(sys.argv[2]), got
 (async () => {
   const browser = await chromium.launch({ headless: true, ...(process.env.CHROMIUM_BIN ? { executablePath: process.env.CHROMIUM_BIN } : {}) });
   try {
+    if (process.env.LAN_SEND_TEST) {
+      const sender = await device(browser, '发送端');
+      const receiver = await device(browser, '接收端', { mobile: true });
+      await receiver.page.locator('#ls-receive').waitFor();
+      await tile(sender, receiver);
+      await tile(receiver, sender);
+      const files = [{ name: '随机.bin', data: crypto.randomBytes(8 * 1024 * 1024 + 37) },
+                     { name: '空白.txt', data: Buffer.alloc(0) }];
+      await transfer(sender, receiver, files, 'relay');
+      assert.match(await newest(sender.page, 'out').textContent(), /LocalSend/);
+      assert.equal(requests.filter(url => url.includes(':53318/upload?')).length, files.length);
+      assert.equal(await receiver.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      await sender.page.locator('#stream-setting .switch-ui').click();
+      await transfer(sender, receiver, files, 'p2p');
+      assert.deepEqual(errors, []);
+      console.log('LocalSend 流式中转：每文件一次上传，下载 SHA-256 一致');
+      return;
+    }
     const alice = await device(browser, '客厅电脑');
     if (SHOTS) {
       await fs.mkdir(SHOTS, { recursive: true });

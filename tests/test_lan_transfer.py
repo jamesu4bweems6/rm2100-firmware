@@ -690,6 +690,11 @@ def serve(port):
     backend = Backend()
     speed = Backend(SPEED.read_text(encoding='utf-8'))
 
+    bridge = None
+    if os.environ.get('LAN_SEND_BIN'):
+        bridge = subprocess.Popen([os.environ['LAN_SEND_BIN'], '127.0.0.1', str(port)],
+                                  env=dict(os.environ, LAN_SEND_PEERS=str(backend.state / 'peers')))
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
 
@@ -705,6 +710,9 @@ def serve(port):
                 self.send_error(404)
                 return
             data = target.read_bytes()
+            if bridge and target.name == 'index.html':
+                data = data.replace(b"connect-src 'self'", b"connect-src 'self' http://127.0.0.1:53318")
+                data = data.replace(b'</head>', b'<meta name="localsend" content="http://127.0.0.1:53318"></head>')
             self.send_response(200)
             self.send_header('Content-Type', {'.js': 'text/javascript', '.css': 'text/css',
                                               '.html': 'text/html'}.get(target.suffix, 'application/octet-stream'))
@@ -740,6 +748,9 @@ def serve(port):
     try:
         server.serve_forever()
     finally:
+        if bridge:
+            bridge.terminate()
+            bridge.wait()
         server.server_close()
         backend.close()
         speed.close()

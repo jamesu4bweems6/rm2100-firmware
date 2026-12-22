@@ -2,7 +2,7 @@
 // 邻传常驻 HTTP：同源入口、连接复用、非阻塞收发，保留原 API 与中转协议。
 'use strict';
 import * as socket from 'socket';
-import { readfile, readlink, mkdir, writefile, rename } from 'fs';
+import { stat, readfile, readlink, mkdir, writefile, rename } from 'fs';
 import { request } from './api.uc';
 
 const addr = ARGV[0];
@@ -27,6 +27,12 @@ const assets = {};
 for (let name in ['index.html', 'app.js', 'qr.js', 'style.css', 'speed.html', 'speed.js']) {
 	assets['/' + name] = readfile(WWW + '/' + name);
 	if (assets['/' + name] == null) die('lan-transfer: missing asset: ' + name + '\n');
+}
+// 只给本机 LAN 地址的流式服务开放跨端口请求。
+if (stat(ARGV[4] || '/usr/sbin/lan-send') && port != 53317 && port != 53318) {
+	let endpoint = 'http://' + addr + ':53318';
+	assets['/index.html'] = replace(assets['/index.html'], "connect-src 'self'", "connect-src 'self' " + endpoint);
+	assets['/index.html'] = replace(assets['/index.html'], '</head>', '<meta name="localsend" content="' + endpoint + '"></head>');
 }
 mkdir(ROOT, 448);
 writefile(ROOT + '/http.json.tmp', sprintf('%J', { address: addr, port: port, pid: int(readlink('/proc/self')) }));

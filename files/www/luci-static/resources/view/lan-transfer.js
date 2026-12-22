@@ -21,7 +21,7 @@ return view.extend({
 		    m, s, o;
 
 		m = new form.Map('lan-transfer', _('内网文件互传'),
-			_('同一路由器下的手机、电脑打开互传页面，就能看到彼此并直接发送文件和文字，不用装应用、不用登录后台。文件优先在设备之间直连传输，直连不通时经路由器分块中转，不占用路由器存储。'));
+			_('同一路由器下的手机、电脑打开互传页面，就能看到彼此并直接发送文件和文字，不用装应用、不用登录后台。新版网页默认对 8 MiB 及以上文件优先使用明文 HTTP 流式中转，可在发送端关闭此选项，优先使用加密直连。用路由器内网 IP 打开页面，还能与 LocalSend 客户端互传文件。'));
 
 		s = m.section(form.NamedSection, 'main', 'lan-transfer');
 		s.addremove = false;
@@ -31,7 +31,7 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.option(form.Value, 'port', _('页面端口'),
-			_('互传页面只监听 LAN 口地址，不会向外网开放。'));
+			_('互传页面只监听 LAN 口地址。请避开 53317 和 53318，使用这两个端口会停用 LocalSend 和流式中转。'));
 		o.datatype = 'port';
 		o.placeholder = '8080';
 		o.rmempty = false;

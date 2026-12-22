@@ -3,7 +3,7 @@
 红米 RM AC2100（MediaTek MT7621A，128MB RAM / 16MB flash）专用 OpenWrt 固件，
 内置**校园网多设备检测规避**套件，通过 GitHub Actions 云端构建，本机无需 Linux 环境。
 
-**当前固件版本：v2.18.0**（刷入后 `cat /etc/campus-fix-version` 查询；LuCI 页脚也显示 `campus-fix vX.Y.Z`）
+**当前固件版本：v2.19.0**（刷入后 `cat /etc/campus-fix-version` 查询；LuCI 页脚也显示 `campus-fix vX.Y.Z`）
 
 **防检测与诊断中心**：LuCI「网络 → 防检测与诊断」统一开关各层多设备反检测规则（TTL/IP-ID/TCP Timestamp 剥离/IPv6 显式阻断/DoH 拦截/上游加密 DNS/明文 HTTP User-Agent 透明改写/流卸载检查），支持一键切换兼容/平衡/严格档位、查看实时规则命中与原始多系统 UA 统计，便于在未知检测机制下逐层排查。详见 [防检测中心说明](docs/campus-antidetect.md)。
 
@@ -88,7 +88,8 @@
 
 - **打开即用**：同一路由器下的设备用浏览器打开 `http://路由器LAN地址:8080/`，自动出现在彼此的「附近的设备」里（随机名字，可改名）。电脑上点「邀请设备」显示二维码，手机扫码即可打开
 - **发文件 / 发文字**：点设备卡片上的按钮或把文件拖上去；对方确认后开始传输，双方都能看到进度、速度、剩余时间，随时可取消。收到的多个文件可「全部保存」或「打包 ZIP」
-- **直连优先，中转兜底**：优先 WebRTC 在设备之间直传（加密，不占路由器 CPU）；路由器 LAN 口上的内网 STUN 应答器帮浏览器拿到真实内网地址，解决部分安卓 / Windows 解析不了 `.local` 地址导致连不上的问题。浏览器不支持 WebRTC 或 9 秒内连不通（如 AP 隔离）时自动改走路由器分块中转（最多占 12 MiB 内存）
+- **LocalSend 文件互传**。用路由器 IPv4 地址打开邻传，可向默认 HTTPS 端口的 LocalSend v2 设备发送文件。要从客户端接收，先点网页上的「接收 LocalSend」，再在客户端选择「邻传 OpenWrt」。
+- **大文件传输**。新版网页默认对含 8 MiB 及以上文件的批次优先采用流式中转，网页到路由器为明文 HTTP。关闭该选项或发小文件时优先用 WebRTC 在设备之间直传（加密，不占路由器 CPU）；路由器 LAN 口上的内网 STUN 应答器帮浏览器拿到真实内网地址，解决部分安卓 / Windows 解析不了 `.local` 地址导致连不上的问题。浏览器不支持 WebRTC 或 9 秒内连不通（如 AP 隔离）时优先通过路由器逐文件流式转发；旧网页仍可使用原分块中转
 - **内网服务**：独立的常驻 HTTP 服务只绑定 LAN 口 IPv4，缺少 socket 模块时回退到 uhttpd；会话与信令只放内存盘，中转块留在进程内存中，重启需重新发送；不改 LuCI 的 uhttpd 和网络规则
 - **文件大小**：v2.11.1 不设固定接收上限，实际容量取决于浏览器和设备剩余空间；ZIP 打包使用 ZIP32，约 4 GiB 以上请逐个保存。不支持断点续传。微信 / QQ 内打开时会提示改用系统浏览器
 - LuCI 页面可开关功能、改端口；命令行：`uci set lan-transfer.main.enabled='0'; uci commit lan-transfer`
@@ -146,7 +147,7 @@
 ## 使用方法
 
 1. **构建**：本仓库已配好 Actions。进 **Actions → Build RM AC2100 OpenWrt
-   firmware → Run workflow**，默认参数（24.10.2 + LuCI + Argon 主题 + 简体中文 + v2.18.0）直接 Run，
+   firmware → Run workflow**，默认参数（24.10.2 + LuCI + Argon 主题 + 简体中文 + v2.19.0）直接 Run，
    约 3-5 分钟出包。可调输入：
    - `openwrt_version`：OpenWrt 底包版本
    - `include_luci`：是否带 LuCI（false = 纯 CLI，省内存）
@@ -178,7 +179,7 @@
 ## 首次进系统检查清单
 
 ```
-cat /etc/campus-fix-version        # 默认应显示 2.18.0
+cat /etc/campus-fix-version        # 默认应显示 2.19.0
 /usr/libexec/campus-antidetect/ctl status          # 当前配置、运行状态和告警
 /usr/libexec/wifi-wgtunnel/ctl status              # WiFi 加密隧道运行状态与计数
 nft list chain inet fw4 campus_ttl_postrouting     # counter 在涨 = TTL 归一生效
@@ -336,6 +337,7 @@ files/
 | v2.17.5 | 校园网认证按服务器提示完整等待，支持复合时长、超过 24 小时的限制和 HTTP 403 中的转义消息。维护提示和页面倒计时不再误触发冷却。临时服务故障会自动重试，明确的账号密码错误仍暂停。诊断页按路由器时间显示冷却是否到期。 |
 | v2.17.6 | 默认档（`balanced`）与初始规则关闭客户端 DoH 拦截（`doh_block=0`，仅严格档或手动开启），避免终端使用代理/VPN 时因 DoH 被拒引发重试与校园 DNS 风暴；修复 `fw4 reload` 后已移除的 `campus_*` 空链/空集合残留在内核表导致「重定向仍在，代理未监听」红字误报的 Bug；诊断页升级至 `campus-antidetect-v4.js`。 |
 | v2.18.0 | 新增「WiFi 加密隧道（WireGuard）」模块：LuCI「网络 → WiFi 加密隧道」（`wifi-wgtunnel-v1.js`）按 SSID 一键将选中 Wi-Fi 的全部外网流量与 DNS 透明封装进 WireGuard 隧道（支持国内 VPS / 家里宽带，有线电脑继续直连校园网且局域网互访与邻传不受影响）。核心包含：网桥层 `0x10000000` 标记与 `netifd` 独立策略路由表 `210`、`dstnat + 2` 强制隧道 DNS DNAT、`filter - 19` 断隧防泄漏 Kill-Switch（含 IPv6 阻断）、一键生成密钥对、粘贴导入 `wg0.conf`、在线连通性测试与自动填入本机公钥的服务端部署模板；同步更新 `campus-antidetect` 规则跳过 `wgtunnel` 内层包与隧道标记，避免双重递增 IP-ID 或劫持隧道 DNS；`fw4guard` 开机守卫覆盖 `/etc/wifi-wgtunnel.nft`；镜像新增 `kmod-wireguard`、`wireguard-tools`、`ip-tiny`。离线控制引擎、前端解析与 CI 真实 `nft -c` 合并规则校验已覆盖，尚待 RM2100 真机与实际 VPS 联调确认。 |
+| v2.19.0 | 邻传支持 LocalSend v2 客户端。新版网页默认对含 8 MiB 及以上文件的批次优先使用流式中转，网页到路由器使用明文 HTTP。关闭该选项可优先加密直连。优化文件校验、预读和缓冲区复用，增加浏览器吞吐量测试。 |
 
 ## 源码回归验证
 

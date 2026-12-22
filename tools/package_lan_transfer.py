@@ -3,6 +3,9 @@
 python tools/package_lan_transfer.py
 输出 firmware-out/lan-transfer-addon.tar.gz 与同名 .sha256（打包结果可复现：固定时间戳、排序、root 属主）。
 """
+import os
+import subprocess
+import tempfile
 import gzip
 import hashlib
 import io
@@ -35,6 +38,8 @@ for dep in /usr/sbin/uhttpd /usr/bin/ucode /usr/lib/ucode/fs.so /usr/lib/ucode/s
 	[ -e "$dep" ] || { echo "缺少 $dep，请先执行：opkg update && opkg install uhttpd ucode ucode-mod-fs ucode-mod-socket" >&2; exit 1; }
 done
 src="$(cd "$(dirname "$0")" && pwd)/files"
+opkg print-architecture | grep -q 'arch mipsel_24kc ' || { echo "此包仅适用于 RM2100 (MIPS 小端 softfloat)" >&2; exit 1; }
+[ ! -x /etc/init.d/lan-transfer ] || /etc/init.d/lan-transfer stop
 # 清掉早期未发布版本的旧文件布局
 rm -f /usr/share/lan-transfer/index.html /usr/share/lan-transfer/app.js /usr/share/lan-transfer/style.css \
 	/usr/share/lan-transfer/cgi-bin/signal /usr/share/luci/menu.d/lan-transfer.json
@@ -46,7 +51,7 @@ rmdir /usr/share/lan-transfer/cgi-bin 2>/dev/null || true
 	mkdir -p "/$(dirname "$f")"
 	cp "$src/$f" "/$f"
 done
-chmod 0755 /etc/init.d/lan-transfer /usr/share/lan-transfer/stun.uc /usr/share/lan-transfer/speed.uc /usr/share/lan-transfer/transfer.uc /usr/share/lan-transfer/www/cgi-bin/api /usr/share/lan-transfer/www/cgi-bin/speed
+chmod 0755 /usr/sbin/lan-send /etc/init.d/lan-transfer /usr/share/lan-transfer/stun.uc /usr/share/lan-transfer/speed.uc /usr/share/lan-transfer/transfer.uc /usr/share/lan-transfer/www/cgi-bin/api /usr/share/lan-transfer/www/cgi-bin/speed
 rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true
 /etc/init.d/lan-transfer enable
 /etc/init.d/lan-transfer restart
@@ -72,6 +77,12 @@ def main():
     with tarfile.open(fileobj=raw, mode='w', format=tarfile.USTAR_FORMAT) as archive:
         add(archive, 'install.sh', INSTALL.encode('utf-8'), 0o755)
         add(archive, 'README.md', (ROOT / 'docs/lan-transfer.md').read_bytes(), 0o644)
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / 'lan-send'
+            subprocess.run(['go', 'build', '-trimpath', '-buildvcs=false', '-ldflags=-s -w', '-o', str(binary), '.'],
+                           cwd=ROOT / 'cmd/lan-send', check=True,
+                           env=dict(os.environ, CGO_ENABLED='0', GOOS='linux', GOARCH='mipsle', GOMIPS='softfloat'))
+            add(archive, 'files/usr/sbin/lan-send', binary.read_bytes(), 0o755)
         for name in FILES:
             data = (ROOT / 'files' / name).read_bytes()
             if b'\r\n' in data:
@@ -81,7 +92,7 @@ def main():
     digest = hashlib.sha256(output.read_bytes()).hexdigest()
     output.with_suffix(output.suffix + '.sha256').write_text(f'{digest}  {output.name}\n', encoding='ascii')
     print(output)
-    print(f'{len(FILES)} 个文件，SHA256: {digest}')
+    print(f'{len(FILES) + 1} 个文件，SHA256: {digest}')
 
 
 if __name__ == '__main__':

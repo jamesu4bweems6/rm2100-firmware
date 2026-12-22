@@ -9,7 +9,7 @@
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="style.css?v=2">
   <script src="qr.js?v=1" defer></script>
-  <script src="app.js?v=2" defer></script>
+  <script src="app.js?v=3" defer></script>
 </head>
 <body>
   <a class="skip" href="#devices">跳到设备列表</a>
@@ -37,6 +37,16 @@
           <p id="me-dev" class="me-dev"></p>
         </div>
         <button id="rename" class="btn ghost small" type="button">改名</button>
+      </div>
+      <button id="ls-receive" type="button" class="btn ghost small" aria-pressed="false" hidden>接收 LocalSend</button>
+      <p id="ls-help" class="hint" hidden>在 LocalSend 中选择「邻传 OpenWrt」，再回到这里确认接收。</p>
+      <div id="stream-setting" hidden>
+        <label class="switch">
+          <input id="prefer-stream" type="checkbox">
+          <span class="switch-ui" aria-hidden="true"></span>
+          <span>大文件优先流式中转</span>
+        </label>
+        <p class="hint">发送 8 MiB 及以上文件时经路由器明文传输。关闭后优先加密直连。</p>
       </div>
       <label class="switch">
         <input id="auto-save" type="checkbox">
